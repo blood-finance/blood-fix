@@ -1,0 +1,782 @@
+namespace blood_fix
+
+/// Computes the FIX protocol checksum (`sum(bytes) mod 256`).
+pub fn compute_checksum(data: [u8]) -> u8 {
+    let acc: u64 = 0
+    for i in 0..data.len() {
+        acc += data[i].to_u64()
+    }
+    (acc & 0xFF).to_u8()
+}
+
+priv fn mark_tag_seen(mut seen: [u64; 16], fields: Vec<FixField>, tag: u32) fails { Error } {
+    if tag < 1024u32 {
+        let word: u64 = (tag / 64u32).to_u64()
+        let bit: u64 = 1u64 << (tag % 64u32).to_u64()
+        if (seen[word] & bit) != 0 {
+            fail Error.DuplicateTag
+        }
+        seen[word] |= bit
+    } else {
+        for i in 0..fields.len() {
+            if fields[i].tag == tag {
+                fail Error.DuplicateTag
+            }
+        }
+    }
+}
+
+priv fn init_envelope_seen() -> [u64; 16] {
+    let seen: [u64; 16] = [0u64; 16]
+    // Reserve envelope/trailer tags 8, 9, 10, 35 in word 0.
+    seen[0] = (1u64 << 8) | (1u64 << 9) | (1u64 << 10) | (1u64 << 35)
+    seen
+}
+
+priv fn parse_tag_bytes(b: [u8]) -> u32 fails { Error } {
+    if b.len() == 0 {
+        fail Error.InvalidTagNumber
+    }
+    // Reject tag 0 and any leading zeros (e.g. "0", "08").
+    if b[0] == '0' {
+        fail Error.InvalidTagNumber
+    }
+    let acc: u64 = 0
+    for i in 0..b.len() {
+        let ch: u8 = b[i]
+        if ch < '0' || ch > '9' {
+            fail Error.InvalidTagNumber
+        }
+        let mul: u64 = acc.checked_mul(10) catch { _ => fail Error.InvalidTagNumber }
+        acc = mul.checked_add((ch - '0').to_u64()) catch { _ => fail Error.InvalidTagNumber }
+        if acc > 4_294_967_295 {
+            fail Error.InvalidTagNumber
+        }
+    }
+    acc.to_u32()
+}
+
+priv fn parse_u64_ascii(b: [u8]) -> u64 fails { Error } {
+    let acc: u64 = 0
+    for i in 0..b.len() {
+        let ch: u8 = b[i]
+        if ch < '0' || ch > '9' {
+            fail Error.InvalidField
+        }
+        let mul: u64 = acc.checked_mul(10) catch { _ => fail Error.InvalidField }
+        acc = mul.checked_add((ch - '0').to_u64()) catch { _ => fail Error.InvalidField }
+    }
+    acc
+}
+
+priv fn parse_u32_ascii(b: [u8]) -> u32 fails { Error } {
+    let v: u64 = parse_u64_ascii(b)?
+    if v > 4_294_967_295 {
+        fail Error.InvalidField
+    }
+    v.to_u32()
+}
+
+priv fn parse_bool_yn(s: str) -> bool fails { Error } {
+    if s == "Y" {
+        true
+    } else if s == "N" {
+        false
+    } else {
+        fail Error.InvalidField
+    }
+}
+
+priv fn scan_field(wire: [u8], start: u64, limit: u64) -> (u32, u64, u64, u64) fails { Error } {
+    let soh: u64 = limit
+    let eq: u64 = limit
+    let i: u64 = start
+    while i < limit {
+        let ch: u8 = wire[i]
+        if ch == SOH {
+            soh = i
+            break
+        }
+        if ch == '=' && eq == limit {
+            eq = i
+        }
+        i += 1
+    }
+    if soh == limit {
+        fail Error.Truncated
+    }
+    if eq == limit {
+        fail Error.InvalidField
+    }
+    let tag: u32 = parse_tag_bytes(wire[start..eq])?
+    let val_start: u64 = eq + 1
+    validate_fix_value_bytes(wire[val_start..soh])?
+    (tag, val_start, soh, soh + 1)
+}
+
+priv fn has_checksum_trailer_at(wire: [u8], pos: u64, body_start: u64) -> bool {
+    if pos <= body_start {
+        return false
+    }
+    wire[pos - 1] == SOH
+        && wire[pos] == '1'
+        && wire[pos + 1] == '0'
+        && wire[pos + 2] == '='
+        && wire[pos + 6] == SOH
+}
+
+priv fn parse_version_bytes(b: [u8]) -> FixVersion fails { Error } {
+    let s: str = std.text.from_utf8_slice(b) ?? fail Error.InvalidBeginString
+    FixVersion.parse(s)?
+}
+
+/// Strictly decodes a FIX wire message delimited by `SOH` (`0x01`).
+///
+/// Enforces:
+/// - `wire.len() <= MAX_FIX_BYTES` (`65_536`)
+/// - Exact envelope order: `8=BeginString` first, `9=BodyLength` second, `35=MsgType` third, `10=CheckSum` last
+/// - Exact `BodyLength` byte count and 3-digit zero-padded mod-256 `CheckSum`
+/// - `<= MAX_FIX_FIELDS` (`256`, including envelope tags), zero duplicate tags, printable ASCII non-empty values, and zero trailing bytes.
+pub fn decode(wire: [u8]) -> FixMessage fails { Error } {
+    if wire.len() > MAX_FIX_BYTES {
+        fail Error.MaxBytesExceeded
+    }
+
+    // 1. Tag 8 (BeginString) MUST be first.
+    let (tag1, v1_start, v1_end, next1) = scan_field(wire, 0, wire.len())?
+    if tag1 != 8u32 {
+        fail Error.InvalidBeginString
+    }
+    let version: FixVersion = parse_version_bytes(wire[v1_start..v1_end])?
+
+    // 2. Tag 9 (BodyLength) MUST be second.
+    let (tag2, v2_start, v2_end, body_start) = scan_field(wire, next1, wire.len())?
+    if tag2 != 9u32 {
+        fail Error.BodyLengthMismatch
+    }
+    let body_len: u64 = parse_u64_ascii(wire[v2_start..v2_end]) catch { _ => fail Error.BodyLengthMismatch }
+    if body_len == 0 {
+        fail Error.BodyLengthMismatch
+    }
+
+    // 3. Verify exact BodyLength and trailing `10=XXX\x01` (always 7 bytes).
+    let remaining: u64 = wire.len() - body_start
+    if remaining < 7 {
+        fail Error.Truncated
+    }
+    let actual_body_len: u64 = remaining - 7
+    if body_len > actual_body_len {
+        if has_checksum_trailer_at(wire, wire.len() - 7, body_start) {
+            fail Error.BodyLengthMismatch
+        }
+        fail Error.Truncated
+    }
+    if body_len < actual_body_len {
+        let cs_pos: u64 = body_start + body_len
+        if wire[cs_pos - 1] == SOH
+            && wire[cs_pos] == '1'
+            && wire[cs_pos + 1] == '0'
+            && wire[cs_pos + 2] == '='
+            && wire[cs_pos + 6] == SOH
+        {
+            // Complete message followed by trailing garbage bytes.
+            fail Error.InvalidField
+        }
+        fail Error.BodyLengthMismatch
+    }
+
+    let checksum_start: u64 = body_start + body_len
+    if wire[checksum_start - 1] != SOH
+        || wire[checksum_start] != '1'
+        || wire[checksum_start + 1] != '0'
+        || wire[checksum_start + 2] != '='
+    {
+        fail Error.BodyLengthMismatch
+    }
+    if wire[checksum_start + 6] != SOH {
+        fail Error.ChecksumMismatch
+    }
+
+    let d0: u8 = wire[checksum_start + 3]
+    let d1: u8 = wire[checksum_start + 4]
+    let d2: u8 = wire[checksum_start + 5]
+    if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' {
+        fail Error.ChecksumMismatch
+    }
+    let declared_sum: u64 = (d0 - '0').to_u64() * 100 + (d1 - '0').to_u64() * 10 + (d2 - '0').to_u64()
+    let expected_sum: u64 = compute_checksum(wire[0..checksum_start]).to_u64()
+    if declared_sum != expected_sum {
+        fail Error.ChecksumMismatch
+    }
+
+    // 4. Tag 35 (MsgType) MUST be the first field inside the body.
+    let (tag3, v3_start, v3_end, body_pos) = scan_field(wire, body_start, checksum_start)?
+    if tag3 != 35u32 {
+        fail Error.MissingRequiredTag
+    }
+    let msg_type: str = std.text.from_utf8_slice(wire[v3_start..v3_end]) ?? fail Error.InvalidField
+
+    // 5. Parse all remaining body fields up to checksum_start.
+    let seen: [u64; 16] = init_envelope_seen()
+    let fields: Vec<FixField> = []
+    let total_fields: u64 = 4
+    let pos: u64 = body_pos
+    while pos < checksum_start {
+        if total_fields >= MAX_FIX_FIELDS {
+            fail Error.MaxFieldsExceeded
+        }
+        let (tag, vs, ve, next_pos) = scan_field(wire, pos, checksum_start)?
+        mark_tag_seen(mut seen, fields, tag)?
+        let val: str = std.text.from_utf8_slice(wire[vs..ve]) ?? fail Error.InvalidField
+        fields.push(FixField { tag, value: val })
+        total_fields += 1
+        pos = next_pos
+    }
+
+    FixMessage {
+        version,
+        msg_type,
+        fields,
+    }
+}
+
+priv fn push_tag_str(mut out: std.bytes.Bytes, tag: u32, value: str) fails { Error } {
+    validate_fix_value_str(value)?
+    out.push_u64(tag.to_u64())
+    out.push_byte('=')
+    out.push_str(value)
+    out.push_byte(SOH)
+}
+
+priv fn push_tag_u64(mut out: std.bytes.Bytes, tag: u32, value: u64) {
+    out.push_u64(tag.to_u64())
+    out.push_byte('=')
+    out.push_u64(value)
+    out.push_byte(SOH)
+}
+
+priv fn push_tag_decimal(mut out: std.bytes.Bytes, tag: u32, value: Decimal) fails { Error } {
+    if value.scale > MAX_DECIMAL_SCALE {
+        fail Error.InvalidDecimal
+    }
+    out.push_u64(tag.to_u64())
+    out.push_byte('=')
+    value.write_to(mut out)
+    out.push_byte(SOH)
+}
+
+priv fn finalize_frame(version: FixVersion, body: std.bytes.Bytes) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 32)
+    out.push_str("8=")
+    out.push_str(version.begin_string())
+    out.push_byte(SOH)
+    out.push_str("9=")
+    out.push_u64(body.len())
+    out.push_byte(SOH)
+    out.push_bytes(body)
+    if out.len() + 7 > MAX_FIX_BYTES {
+        fail Error.MaxBytesExceeded
+    }
+    let csum: u64 = compute_checksum(out).to_u64()
+    out.push_str("10=")
+    out.push_byte((csum / 100).to_u8() + '0')
+    out.push_byte(((csum / 10) % 10).to_u8() + '0')
+    out.push_byte((csum % 10).to_u8() + '0')
+    out.push_byte(SOH)
+    out.into_vec()
+}
+
+/// Strictly encodes a generic `FixMessage` into `SOH`-delimited wire bytes with exact `BodyLength` and `CheckSum`.
+pub fn encode(msg: FixMessage) -> Vec<u8> fails { Error } {
+    validate_fix_value_str(msg.msg_type)?
+    if msg.fields.len() + 4 > MAX_FIX_FIELDS {
+        fail Error.MaxFieldsExceeded
+    }
+    let seen: [u64; 16] = init_envelope_seen()
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg.fields.len() * 16 + 16)
+    body.push_str("35=")
+    body.push_str(msg.msg_type)
+    body.push_byte(SOH)
+
+    for i in 0..msg.fields.len() {
+        let tag: u32 = msg.fields[i].tag
+        if tag == 0u32 {
+            fail Error.InvalidTagNumber
+        }
+        if tag < 1024u32 {
+            let word: u64 = (tag / 64u32).to_u64()
+            let bit: u64 = 1u64 << (tag % 64u32).to_u64()
+            if (seen[word] & bit) != 0 {
+                fail Error.DuplicateTag
+            }
+            seen[word] |= bit
+        } else {
+            for j in 0..i {
+                if msg.fields[j].tag == tag {
+                    fail Error.DuplicateTag
+                }
+            }
+        }
+        push_tag_str(mut body, tag, msg.fields[i].value)?
+    }
+
+    finalize_frame(msg.version, body)?
+}
+
+// =============================================================================
+// Typed Domain Message Encoders & Decoders (35=D, 35=8, 35=F, 35=0, 35=A)
+// =============================================================================
+
+priv fn write_header(mut body: std.bytes.Bytes, msg_type: str, h: FixHeader) fails { Error } {
+    if h.msg_seq_num == 0 {
+        fail Error.InvalidField
+    }
+    push_tag_str(mut body, 35u32, msg_type)?
+    push_tag_str(mut body, 49u32, h.sender_comp_id)?
+    push_tag_str(mut body, 56u32, h.target_comp_id)?
+    push_tag_u64(mut body, 34u32, h.msg_seq_num)
+    push_tag_str(mut body, 52u32, h.sending_time)?
+    if h.poss_dup {
+        push_tag_str(mut body, 43u32, "Y")?
+    }
+}
+
+priv fn extract_header(msg: FixMessage) -> FixHeader fails { Error } {
+    let sender: Option<str> = .None
+    let target: Option<str> = .None
+    let seq_num: Option<u64> = .None
+    let sending_time: Option<str> = .None
+    let poss_dup: bool = false
+
+    for i in 0..msg.fields.len() {
+        let tag: u32 = msg.fields[i].tag
+        if tag == 49u32 {
+            sender = .Some(msg.fields[i].value.clone())
+        } else if tag == 56u32 {
+            target = .Some(msg.fields[i].value.clone())
+        } else if tag == 34u32 {
+            let b: [u8] = msg.fields[i].value
+            let n: u64 = parse_u64_ascii(b)?
+            if n == 0 {
+                fail Error.InvalidField
+            }
+            seq_num = .Some(n)
+        } else if tag == 52u32 {
+            sending_time = .Some(msg.fields[i].value.clone())
+        } else if tag == 43u32 {
+            poss_dup = parse_bool_yn(msg.fields[i].value)?
+        }
+    }
+
+    FixHeader {
+        version: msg.version,
+        sender_comp_id: sender ?? fail Error.MissingRequiredTag,
+        target_comp_id: target ?? fail Error.MissingRequiredTag,
+        msg_seq_num: seq_num ?? fail Error.MissingRequiredTag,
+        sending_time: sending_time ?? fail Error.MissingRequiredTag,
+        poss_dup,
+    }
+}
+
+/// Encodes a typed `NewOrderSingle` (`35=D`) directly into strict FIX wire bytes.
+pub fn encode_new_order_single(order: NewOrderSingle) -> Vec<u8> fails { Error } {
+    if !order.order_qty.is_positive() {
+        fail Error.InvalidField
+    }
+    match order.ord_type {
+        .Limit => {
+            if order.price is .None {
+                fail Error.MissingRequiredTag
+            }
+        }
+        .Market => {}
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192)
+    write_header(mut body, "D", order.header)?
+    push_tag_str(mut body, 11u32, order.cl_ord_id)?
+    push_tag_str(mut body, 55u32, order.symbol)?
+    push_tag_str(mut body, 54u32, order.side.wire_code())?
+    push_tag_str(mut body, 60u32, order.transact_time)?
+    push_tag_decimal(mut body, 38u32, order.order_qty)?
+    push_tag_str(mut body, 40u32, order.ord_type.wire_code())?
+    if order.price is .Some(px) {
+        push_tag_decimal(mut body, 44u32, px)?
+    }
+    if order.time_in_force is .Some(tif) {
+        push_tag_str(mut body, 59u32, tif.wire_code())?
+    }
+    finalize_frame(order.header.version, body)?
+}
+
+/// Converts a decoded `FixMessage` into a typed `NewOrderSingle` (`35=D`).
+pub fn NewOrderSingle.from_fix_message(msg: FixMessage) -> NewOrderSingle fails { Error } {
+    if msg.msg_type != "D" {
+        fail Error.InvalidField
+    }
+    let header: FixHeader = extract_header(msg)?
+    let cl_ord_id: Option<str> = .None
+    let symbol: Option<str> = .None
+    let side: Option<Side> = .None
+    let transact_time: Option<str> = .None
+    let order_qty: Option<Decimal> = .None
+    let ord_type: Option<OrdType> = .None
+    let price: Option<Decimal> = .None
+    let time_in_force: Option<TimeInForce> = .None
+
+    for i in 0..msg.fields.len() {
+        let tag: u32 = msg.fields[i].tag
+        if tag == 11u32 {
+            cl_ord_id = .Some(msg.fields[i].value.clone())
+        } else if tag == 55u32 {
+            symbol = .Some(msg.fields[i].value.clone())
+        } else if tag == 54u32 {
+            side = .Some(Side.parse(msg.fields[i].value)?)
+        } else if tag == 60u32 {
+            transact_time = .Some(msg.fields[i].value.clone())
+        } else if tag == 38u32 {
+            let qty: Decimal = parse_decimal(msg.fields[i].value)?
+            if !qty.is_positive() {
+                fail Error.InvalidField
+            }
+            order_qty = .Some(qty)
+        } else if tag == 40u32 {
+            ord_type = .Some(OrdType.parse(msg.fields[i].value)?)
+        } else if tag == 44u32 {
+            price = .Some(parse_decimal(msg.fields[i].value)?)
+        } else if tag == 59u32 {
+            time_in_force = .Some(TimeInForce.parse(msg.fields[i].value)?)
+        }
+    }
+
+    let resolved_ord_type: OrdType = ord_type ?? fail Error.MissingRequiredTag
+    match resolved_ord_type {
+        .Limit => {
+            if price is .None {
+                fail Error.MissingRequiredTag
+            }
+        }
+        .Market => {}
+    }
+
+    NewOrderSingle {
+        header,
+        cl_ord_id: cl_ord_id ?? fail Error.MissingRequiredTag,
+        symbol: symbol ?? fail Error.MissingRequiredTag,
+        side: side ?? fail Error.MissingRequiredTag,
+        transact_time: transact_time ?? fail Error.MissingRequiredTag,
+        order_qty: order_qty ?? fail Error.MissingRequiredTag,
+        ord_type: resolved_ord_type,
+        price,
+        time_in_force,
+    }
+}
+
+/// Decodes a `NewOrderSingle` (`35=D`) directly from FIX wire bytes.
+pub fn decode_new_order_single(wire: [u8]) -> NewOrderSingle fails { Error } {
+    let msg: FixMessage = decode(wire)?
+    NewOrderSingle.from_fix_message(msg)?
+}
+
+/// Encodes a typed `ExecutionReport` (`35=8`) directly into strict FIX wire bytes.
+pub fn encode_execution_report(report: ExecutionReport) -> Vec<u8> fails { Error } {
+    if !report.leaves_qty.is_non_negative()
+        || !report.cum_qty.is_non_negative()
+        || !report.avg_px.is_non_negative()
+    {
+        fail Error.InvalidField
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(224)
+    write_header(mut body, "8", report.header)?
+    push_tag_str(mut body, 37u32, report.order_id)?
+    push_tag_str(mut body, 17u32, report.exec_id)?
+    if report.cl_ord_id is .Some(cid) {
+        push_tag_str(mut body, 11u32, cid)?
+    }
+    push_tag_str(mut body, 150u32, report.exec_type.wire_code())?
+    push_tag_str(mut body, 39u32, report.ord_status.wire_code())?
+    push_tag_str(mut body, 55u32, report.symbol)?
+    push_tag_str(mut body, 54u32, report.side.wire_code())?
+    push_tag_decimal(mut body, 151u32, report.leaves_qty)?
+    push_tag_decimal(mut body, 14u32, report.cum_qty)?
+    push_tag_decimal(mut body, 6u32, report.avg_px)?
+    if report.last_qty is .Some(lq) {
+        if !lq.is_non_negative() {
+            fail Error.InvalidField
+        }
+        push_tag_decimal(mut body, 32u32, lq)?
+    }
+    if report.last_px is .Some(lp) {
+        push_tag_decimal(mut body, 31u32, lp)?
+    }
+    finalize_frame(report.header.version, body)?
+}
+
+/// Converts a decoded `FixMessage` into a typed `ExecutionReport` (`35=8`).
+pub fn ExecutionReport.from_fix_message(msg: FixMessage) -> ExecutionReport fails { Error } {
+    if msg.msg_type != "8" {
+        fail Error.InvalidField
+    }
+    let header: FixHeader = extract_header(msg)?
+    let order_id: Option<str> = .None
+    let exec_id: Option<str> = .None
+    let cl_ord_id: Option<str> = .None
+    let exec_type: Option<ExecType> = .None
+    let ord_status: Option<OrdStatus> = .None
+    let symbol: Option<str> = .None
+    let side: Option<Side> = .None
+    let leaves_qty: Option<Decimal> = .None
+    let cum_qty: Option<Decimal> = .None
+    let avg_px: Option<Decimal> = .None
+    let last_qty: Option<Decimal> = .None
+    let last_px: Option<Decimal> = .None
+
+    for i in 0..msg.fields.len() {
+        let tag: u32 = msg.fields[i].tag
+        if tag == 37u32 {
+            order_id = .Some(msg.fields[i].value.clone())
+        } else if tag == 17u32 {
+            exec_id = .Some(msg.fields[i].value.clone())
+        } else if tag == 11u32 {
+            cl_ord_id = .Some(msg.fields[i].value.clone())
+        } else if tag == 150u32 {
+            exec_type = .Some(ExecType.parse(msg.fields[i].value)?)
+        } else if tag == 39u32 {
+            ord_status = .Some(OrdStatus.parse(msg.fields[i].value)?)
+        } else if tag == 55u32 {
+            symbol = .Some(msg.fields[i].value.clone())
+        } else if tag == 54u32 {
+            side = .Some(Side.parse(msg.fields[i].value)?)
+        } else if tag == 151u32 {
+            let v: Decimal = parse_decimal(msg.fields[i].value)?
+            if !v.is_non_negative() {
+                fail Error.InvalidField
+            }
+            leaves_qty = .Some(v)
+        } else if tag == 14u32 {
+            let v: Decimal = parse_decimal(msg.fields[i].value)?
+            if !v.is_non_negative() {
+                fail Error.InvalidField
+            }
+            cum_qty = .Some(v)
+        } else if tag == 6u32 {
+            let v: Decimal = parse_decimal(msg.fields[i].value)?
+            if !v.is_non_negative() {
+                fail Error.InvalidField
+            }
+            avg_px = .Some(v)
+        } else if tag == 32u32 {
+            let v: Decimal = parse_decimal(msg.fields[i].value)?
+            if !v.is_non_negative() {
+                fail Error.InvalidField
+            }
+            last_qty = .Some(v)
+        } else if tag == 31u32 {
+            last_px = .Some(parse_decimal(msg.fields[i].value)?)
+        }
+    }
+
+    ExecutionReport {
+        header,
+        order_id: order_id ?? fail Error.MissingRequiredTag,
+        exec_id: exec_id ?? fail Error.MissingRequiredTag,
+        cl_ord_id,
+        exec_type: exec_type ?? fail Error.MissingRequiredTag,
+        ord_status: ord_status ?? fail Error.MissingRequiredTag,
+        symbol: symbol ?? fail Error.MissingRequiredTag,
+        side: side ?? fail Error.MissingRequiredTag,
+        leaves_qty: leaves_qty ?? fail Error.MissingRequiredTag,
+        cum_qty: cum_qty ?? fail Error.MissingRequiredTag,
+        avg_px: avg_px ?? fail Error.MissingRequiredTag,
+        last_qty,
+        last_px,
+    }
+}
+
+/// Decodes an `ExecutionReport` (`35=8`) directly from FIX wire bytes.
+pub fn decode_execution_report(wire: [u8]) -> ExecutionReport fails { Error } {
+    let msg: FixMessage = decode(wire)?
+    ExecutionReport.from_fix_message(msg)?
+}
+
+/// Encodes a typed `OrderCancelRequest` (`35=F`) directly into strict FIX wire bytes.
+pub fn encode_order_cancel_request(req: OrderCancelRequest) -> Vec<u8> fails { Error } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160)
+    write_header(mut body, "F", req.header)?
+    push_tag_str(mut body, 41u32, req.orig_cl_ord_id)?
+    push_tag_str(mut body, 11u32, req.cl_ord_id)?
+    push_tag_str(mut body, 55u32, req.symbol)?
+    push_tag_str(mut body, 54u32, req.side.wire_code())?
+    push_tag_str(mut body, 60u32, req.transact_time)?
+    if req.order_qty is .Some(qty) {
+        if !qty.is_positive() {
+            fail Error.InvalidField
+        }
+        push_tag_decimal(mut body, 38u32, qty)?
+    }
+    finalize_frame(req.header.version, body)?
+}
+
+/// Converts a decoded `FixMessage` into a typed `OrderCancelRequest` (`35=F`).
+pub fn OrderCancelRequest.from_fix_message(msg: FixMessage) -> OrderCancelRequest fails { Error } {
+    if msg.msg_type != "F" {
+        fail Error.InvalidField
+    }
+    let header: FixHeader = extract_header(msg)?
+    let orig_cl_ord_id: Option<str> = .None
+    let cl_ord_id: Option<str> = .None
+    let symbol: Option<str> = .None
+    let side: Option<Side> = .None
+    let transact_time: Option<str> = .None
+    let order_qty: Option<Decimal> = .None
+
+    for i in 0..msg.fields.len() {
+        let tag: u32 = msg.fields[i].tag
+        if tag == 41u32 {
+            orig_cl_ord_id = .Some(msg.fields[i].value.clone())
+        } else if tag == 11u32 {
+            cl_ord_id = .Some(msg.fields[i].value.clone())
+        } else if tag == 55u32 {
+            symbol = .Some(msg.fields[i].value.clone())
+        } else if tag == 54u32 {
+            side = .Some(Side.parse(msg.fields[i].value)?)
+        } else if tag == 60u32 {
+            transact_time = .Some(msg.fields[i].value.clone())
+        } else if tag == 38u32 {
+            let qty: Decimal = parse_decimal(msg.fields[i].value)?
+            if !qty.is_positive() {
+                fail Error.InvalidField
+            }
+            order_qty = .Some(qty)
+        }
+    }
+
+    OrderCancelRequest {
+        header,
+        orig_cl_ord_id: orig_cl_ord_id ?? fail Error.MissingRequiredTag,
+        cl_ord_id: cl_ord_id ?? fail Error.MissingRequiredTag,
+        symbol: symbol ?? fail Error.MissingRequiredTag,
+        side: side ?? fail Error.MissingRequiredTag,
+        transact_time: transact_time ?? fail Error.MissingRequiredTag,
+        order_qty,
+    }
+}
+
+/// Decodes an `OrderCancelRequest` (`35=F`) directly from FIX wire bytes.
+pub fn decode_order_cancel_request(wire: [u8]) -> OrderCancelRequest fails { Error } {
+    let msg: FixMessage = decode(wire)?
+    OrderCancelRequest.from_fix_message(msg)?
+}
+
+/// Encodes a typed `Heartbeat` (`35=0`) directly into strict FIX wire bytes.
+pub fn encode_heartbeat(hb: Heartbeat) -> Vec<u8> fails { Error } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
+    write_header(mut body, "0", hb.header)?
+    if hb.test_req_id is .Some(tid) {
+        push_tag_str(mut body, 112u32, tid)?
+    }
+    finalize_frame(hb.header.version, body)?
+}
+
+/// Converts a decoded `FixMessage` into a typed `Heartbeat` (`35=0`).
+pub fn Heartbeat.from_fix_message(msg: FixMessage) -> Heartbeat fails { Error } {
+    if msg.msg_type != "0" {
+        fail Error.InvalidField
+    }
+    let header: FixHeader = extract_header(msg)?
+    let test_req_id: Option<str> = .None
+    for i in 0..msg.fields.len() {
+        if msg.fields[i].tag == 112u32 {
+            test_req_id = .Some(msg.fields[i].value.clone())
+        }
+    }
+    Heartbeat {
+        header,
+        test_req_id,
+    }
+}
+
+/// Decodes a `Heartbeat` (`35=0`) directly from FIX wire bytes.
+pub fn decode_heartbeat(wire: [u8]) -> Heartbeat fails { Error } {
+    let msg: FixMessage = decode(wire)?
+    Heartbeat.from_fix_message(msg)?
+}
+
+/// Encodes a typed `Logon` (`35=A`) directly into strict FIX wire bytes.
+pub fn encode_logon(logon: Logon) -> Vec<u8> fails { Error } {
+    if logon.heart_bt_int == 0u32 {
+        fail Error.InvalidField
+    }
+    match logon.header.version {
+        .FixT11 => {
+            if logon.default_appl_ver_id is .None {
+                fail Error.MissingRequiredTag
+            }
+        }
+        .Fix42 | .Fix44 => {}
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    write_header(mut body, "A", logon.header)?
+    push_tag_u64(mut body, 98u32, logon.encrypt_method.to_u64())
+    push_tag_u64(mut body, 108u32, logon.heart_bt_int.to_u64())
+    if logon.reset_seq_num_flag {
+        push_tag_str(mut body, 141u32, "Y")?
+    }
+    if logon.default_appl_ver_id is .Some(ver_id) {
+        push_tag_str(mut body, 1137u32, ver_id)?
+    }
+    finalize_frame(logon.header.version, body)?
+}
+
+/// Converts a decoded `FixMessage` into a typed `Logon` (`35=A`).
+pub fn Logon.from_fix_message(msg: FixMessage) -> Logon fails { Error } {
+    if msg.msg_type != "A" {
+        fail Error.InvalidField
+    }
+    let header: FixHeader = extract_header(msg)?
+    let encrypt_method: Option<u32> = .None
+    let heart_bt_int: Option<u32> = .None
+    let reset_seq_num_flag: bool = false
+    let default_appl_ver_id: Option<str> = .None
+
+    for i in 0..msg.fields.len() {
+        let tag: u32 = msg.fields[i].tag
+        if tag == 98u32 {
+            let b: [u8] = msg.fields[i].value
+            encrypt_method = .Some(parse_u32_ascii(b)?)
+        } else if tag == 108u32 {
+            let b: [u8] = msg.fields[i].value
+            let hb: u32 = parse_u32_ascii(b)?
+            if hb == 0u32 {
+                fail Error.InvalidField
+            }
+            heart_bt_int = .Some(hb)
+        } else if tag == 141u32 {
+            reset_seq_num_flag = parse_bool_yn(msg.fields[i].value)?
+        } else if tag == 1137u32 {
+            default_appl_ver_id = .Some(msg.fields[i].value.clone())
+        }
+    }
+
+    match header.version {
+        .FixT11 => {
+            if default_appl_ver_id is .None {
+                fail Error.MissingRequiredTag
+            }
+        }
+        .Fix42 | .Fix44 => {}
+    }
+
+    Logon {
+        header,
+        encrypt_method: encrypt_method ?? fail Error.MissingRequiredTag,
+        heart_bt_int: heart_bt_int ?? fail Error.MissingRequiredTag,
+        reset_seq_num_flag,
+        default_appl_ver_id,
+    }
+}
+
+/// Decodes a `Logon` (`35=A`) directly from FIX wire bytes.
+pub fn decode_logon(wire: [u8]) -> Logon fails { Error } {
+    let msg: FixMessage = decode(wire)?
+    Logon.from_fix_message(msg)?
+}

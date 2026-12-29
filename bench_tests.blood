@@ -1,0 +1,74 @@
+namespace blood_fix
+
+priv fn bench_sample_new_order_single() -> NewOrderSingle {
+    NewOrderSingle {
+        header: FixHeader {
+            version: FixVersion.Fix44,
+            sender_comp_id: "CLIENT1",
+            target_comp_id: "BROKER1",
+            msg_seq_num: 42,
+            sending_time: "20261229-20:45:00.123",
+            poss_dup: false,
+        },
+        cl_ord_id: "ORD-20261229-0001",
+        symbol: "AAPL",
+        side: Side.Buy,
+        transact_time: "20261229-20:45:00.123",
+        order_qty: Decimal { mantissa: 10000i64, scale: 2u8 },
+        ord_type: OrdType.Limit,
+        price: .Some(Decimal { mantissa: 1854250i64, scale: 4u8 }),
+        time_in_force: .Some(TimeInForce.Day),
+    }
+}
+
+/// Benchmarks decoding a full FIX 4.4 `NewOrderSingle` (`35=D`) limit order from SOH wire bytes.
+pub fn bench_decode_new_order_single(mut b: std.perf.Bencher) -> u64 {
+    let order: NewOrderSingle = bench_sample_new_order_single()
+    let wire: Vec<u8> = match try encode_new_order_single(order) {
+        .Ok(w) => w
+        .Err(_) => {
+            assert false
+            return 0
+        }
+    }
+    let acc: u64 = 0
+    while b.step() {
+        match try decode_new_order_single(wire) {
+            .Ok(decoded) => {
+                acc += decoded.header.msg_seq_num
+                if decoded.price is .Some(px) {
+                    acc += px.mantissa.to_u64()
+                }
+            }
+            .Err(_) => {
+                assert false
+            }
+        }
+    }
+    acc.black_box()
+}
+
+/// Benchmarks encoding + decoding a full FIX 4.4 `NewOrderSingle` (`35=D`) limit order roundtrip.
+pub fn bench_roundtrip_new_order_single(mut b: std.perf.Bencher) -> u64 {
+    let order: NewOrderSingle = bench_sample_new_order_single()
+    let acc: u64 = 0
+    while b.step() {
+        match try encode_new_order_single(order) {
+            .Ok(wire) => match try decode_new_order_single(wire) {
+                .Ok(decoded) => {
+                    acc += decoded.header.msg_seq_num
+                    if decoded.price is .Some(px) {
+                        acc += px.mantissa.to_u64()
+                    }
+                }
+                .Err(_) => {
+                    assert false
+                }
+            }
+            .Err(_) => {
+                assert false
+            }
+        }
+    }
+    acc.black_box()
+}

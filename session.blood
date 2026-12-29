@@ -1,0 +1,117 @@
+namespace blood_fix
+
+/// Action returned by `SessionState.on_inbound_seq` according to FIX session sequence rules.
+@derive(Copy, Eq, Show)
+pub enum InSeqAction {
+    /// Sequence matches `next_in_seq`; caller should process the message (`next_in_seq` was advanced).
+    Accept
+    /// Sequence is lower than `next_in_seq` with `PossDupFlag=Y`; caller should safely ignore it.
+    IgnorePossDup
+    /// Sequence is higher than `next_in_seq`; caller should send `ResendRequest` for `[begin_seq, end_seq]`.
+    RequestResend {
+        begin_seq: u64
+        end_seq: u64
+    }
+    /// Sequence is `0` or lower than `next_in_seq` without `PossDupFlag=Y`; fatal session error.
+    FatalSequenceTooLow
+}
+
+/// Pure deterministic FIX session sequence state machine.
+/// FIX message sequence numbers start at `1` for both inbound and outbound streams.
+@derive(Copy, Eq, Show)
+pub struct SessionState {
+    priv next_in: u64
+    priv next_out: u64
+}
+
+/// Creates a fresh FIX session expecting inbound `MsgSeqNum = 1` and issuing outbound `MsgSeqNum = 1`.
+pub fn SessionState.new() -> SessionState {
+    SessionState {
+        next_in: 1,
+        next_out: 1,
+    }
+}
+
+/// Restores a FIX session at explicit expected inbound and next outbound sequence numbers (both `>= 1`).
+pub fn SessionState.with_seqs(next_in: u64, next_out: u64) -> SessionState fails { Error } {
+    if next_in == 0 || next_out == 0 {
+        fail Error.InvalidField
+    }
+    SessionState {
+        next_in,
+        next_out,
+    }
+}
+
+/// Returns the next expected inbound `MsgSeqNum`.
+pub fn SessionState.next_in_seq(s: SessionState) -> u64 {
+    s.next_in
+}
+
+/// Returns the next outbound `MsgSeqNum` to be assigned.
+pub fn SessionState.next_out_seq(s: SessionState) -> u64 {
+    s.next_out
+}
+
+/// Resets both inbound and outbound sequence numbers back to `1` (e.g., on `Logon` with `ResetSeqNumFlag=Y`).
+pub fn SessionState.reset(mut s: SessionState) {
+    s.next_in = 1
+    s.next_out = 1
+}
+
+/// Allocates and returns the next outbound `MsgSeqNum`, advancing `next_out_seq` by 1.
+pub fn SessionState.next_outbound_seq(mut s: SessionState) -> u64 {
+    let seq: u64 = s.next_out
+    if s.next_out < std.u64.MAX {
+        s.next_out += 1
+    }
+    seq
+}
+
+/// Processes an inbound message's `MsgSeqNum` and `PossDupFlag`, updating `next_in_seq` only on `.Accept`.
+pub fn SessionState.on_inbound_seq(mut s: SessionState, seq: u64, poss_dup: bool) -> InSeqAction {
+    if seq == 0 {
+        return InSeqAction.FatalSequenceTooLow
+    }
+    if seq == s.next_in {
+        if s.next_in < std.u64.MAX {
+            s.next_in += 1
+        }
+        return InSeqAction.Accept
+    }
+    if seq > s.next_in {
+        return InSeqAction.RequestResend {
+            begin_seq: s.next_in,
+            end_seq: seq - 1,
+        }
+    }
+    if poss_dup {
+        InSeqAction.IgnorePossDup
+    } else {
+        InSeqAction.FatalSequenceTooLow
+    }
+}
+
+/// Fallible wrapper over `on_inbound_seq` that surfaces sequence anomalies as typed `Error`s:
+/// returns `true` if accepted, `false` if ignored (`PossDup`), fails `Error.SequenceGap` on gaps,
+/// and fails `Error.SequenceTooLow` on fatal low sequence numbers.
+pub fn SessionState.check_inbound_seq(mut s: SessionState, seq: u64, poss_dup: bool) -> bool fails { Error } {
+    match s.on_inbound_seq(seq, poss_dup) {
+        .Accept => true
+        .IgnorePossDup => false
+        .RequestResend { begin_seq: _, end_seq: _ } => fail Error.SequenceGap
+        .FatalSequenceTooLow => fail Error.SequenceTooLow
+    }
+}
+
+/// Applies a FIX `SequenceReset` (`35=4`) advancing `next_in_seq` to `new_seq_no`.
+/// Rejects rollbacks (`new_seq_no < next_in_seq`) or non-advancing GapFill resets (`new_seq_no <= next_in_seq`).
+pub fn SessionState.on_sequence_reset(mut s: SessionState, new_seq_no: u64, gap_fill: bool) fails { Error } {
+    if new_seq_no < s.next_in {
+        fail Error.SequenceTooLow
+    }
+    if gap_fill && new_seq_no == s.next_in {
+        fail Error.SequenceTooLow
+    }
+    s.next_in = new_seq_no
+}

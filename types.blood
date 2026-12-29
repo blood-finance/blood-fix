@@ -1,0 +1,546 @@
+namespace blood_fix
+
+/// Standard FIX field delimiter byte (ASCII Start of Header, `0x01`).
+pub const SOH: u8 = 0x01u8
+
+/// Maximum permitted wire length of a single FIX frame in bytes (`64 KiB`).
+pub const MAX_FIX_BYTES: u64 = 65_536
+
+/// Maximum permitted number of fields in a single FIX message (including envelope tags `8`, `9`, `35`, `10`).
+pub const MAX_FIX_FIELDS: u64 = 256
+
+/// Maximum permitted decimal scale for fixed-point `Decimal` values (`10^18` fits in `u64`).
+pub const MAX_DECIMAL_SCALE: u8 = 18u8
+
+priv const MAX_I64_POS_MAG: u64 = 9_223_372_036_854_775_807
+priv const MAX_I64_NEG_MAG: u64 = 9_223_372_036_854_775_808
+
+/// Recoverable FIX wire framing, field, decimal, typed-message, and session errors.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Truncated
+    InvalidBeginString
+    BodyLengthMismatch
+    ChecksumMismatch
+    DuplicateTag
+    MissingRequiredTag
+    InvalidTagNumber
+    InvalidDecimal
+    MaxFieldsExceeded
+    MaxBytesExceeded
+    SequenceGap
+    SequenceTooLow
+    InvalidField
+}
+
+/// Supported FIX protocol versions (tag `8=BeginString`).
+@derive(Copy, Eq, Hash, Show)
+pub enum FixVersion {
+    Fix42
+    Fix44
+    FixT11
+}
+
+/// Returns the canonical wire `BeginString` (`"FIX.4.2"`, `"FIX.4.4"`, or `"FIXT.1.1"`).
+pub fn FixVersion.begin_string(v: FixVersion) -> str {
+    match v {
+        .Fix42 => "FIX.4.2"
+        .Fix44 => "FIX.4.4"
+        .FixT11 => "FIXT.1.1"
+    }
+}
+
+/// Parses a FIX `BeginString` value into a `FixVersion`.
+pub fn FixVersion.parse(s: str) -> FixVersion fails { Error } {
+    if s == "FIX.4.2" {
+        FixVersion.Fix42
+    } else if s == "FIX.4.4" {
+        FixVersion.Fix44
+    } else if s == "FIXT.1.1" {
+        FixVersion.FixT11
+    } else {
+        fail Error.InvalidBeginString
+    }
+}
+
+/// Exact scaled fixed-point decimal (`value = mantissa * 10^(-scale)`).
+/// Uses integer arithmetic exclusively — zero floating-point operations.
+@derive(Copy, Eq, Hash)
+pub struct Decimal {
+    pub mantissa: i64
+    pub scale: u8
+}
+
+/// Constructs a validated `Decimal` enforcing `scale <= MAX_DECIMAL_SCALE` (`18`).
+pub fn Decimal.new(mantissa: i64, scale: u8) -> Decimal fails { Error } {
+    if scale > MAX_DECIMAL_SCALE {
+        fail Error.InvalidDecimal
+    }
+    Decimal { mantissa, scale }
+}
+
+/// Parses an ASCII decimal string (e.g. `"185.425"`, `"-0.01"`, `"100"`) into an exact `Decimal`.
+/// Rejects empty strings, leading `+`, whitespace, trailing/leading dots, scientific notation,
+/// scales above `18`, and values outside signed 64-bit integer mantissa range.
+pub fn parse_decimal(text: str) -> Decimal fails { Error } {
+    let b: [u8] = text
+    parse_decimal_bytes(b)?
+}
+
+/// Parses an ASCII decimal byte slice into an exact `Decimal`.
+pub fn parse_decimal_bytes(b: [u8]) -> Decimal fails { Error } {
+    if b.len() == 0 {
+        fail Error.InvalidDecimal
+    }
+    let idx: u64 = 0
+    let neg: bool = false
+    if b[0] == '-' {
+        neg = true
+        idx = 1
+    }
+    let mag: u64 = 0
+    let scale: u8 = 0u8
+    let seen_dot: bool = false
+    let seen_int_digit: bool = false
+    let seen_frac_digit: bool = false
+
+    while idx < b.len() {
+        let ch: u8 = b[idx]
+        if ch == '.' {
+            if seen_dot || !seen_int_digit {
+                fail Error.InvalidDecimal
+            }
+            seen_dot = true
+        } else if ch >= '0' && ch <= '9' {
+            let d: u64 = (ch - '0').to_u64()
+            if seen_dot {
+                if scale >= MAX_DECIMAL_SCALE {
+                    fail Error.InvalidDecimal
+                }
+                scale += 1u8
+                seen_frac_digit = true
+            } else {
+                seen_int_digit = true
+            }
+            let mul10: u64 = mag.checked_mul(10) catch { _ => fail Error.InvalidDecimal }
+            mag = mul10.checked_add(d) catch { _ => fail Error.InvalidDecimal }
+        } else {
+            fail Error.InvalidDecimal
+        }
+        idx += 1
+    }
+
+    if !seen_int_digit || (seen_dot && !seen_frac_digit) {
+        fail Error.InvalidDecimal
+    }
+
+    let mantissa: i64 = if mag == 0 {
+        0i64
+    } else if neg {
+        if mag > MAX_I64_NEG_MAG {
+            fail Error.InvalidDecimal
+        }
+        if mag == MAX_I64_NEG_MAG {
+            std.i64.MIN
+        } else {
+            0i64 - mag.to_i64()
+        }
+    } else {
+        if mag > MAX_I64_POS_MAG {
+            fail Error.InvalidDecimal
+        }
+        mag.to_i64()
+    }
+    Decimal { mantissa, scale }
+}
+
+/// Alias for `parse_decimal(text)` on the `Decimal` type.
+pub fn Decimal.parse(text: str) -> Decimal fails { Error } {
+    parse_decimal(text)?
+}
+
+/// Returns `true` when `d` is strictly greater than zero.
+pub fn Decimal.is_positive(d: Decimal) -> bool {
+    d.mantissa > 0i64
+}
+
+/// Returns `true` when `d` is greater than or equal to zero.
+pub fn Decimal.is_non_negative(d: Decimal) -> bool {
+    d.mantissa >= 0i64
+}
+
+/// Writes the exact canonical decimal representation of `d` into `out` without floats.
+pub fn Decimal.write_to(d: Decimal, mut out: std.bytes.Bytes) {
+    let is_neg: bool = d.mantissa < 0i64
+    let abs_val: u64 = if is_neg {
+        if d.mantissa == std.i64.MIN {
+            MAX_I64_NEG_MAG
+        } else {
+            (0i64 - d.mantissa).to_u64()
+        }
+    } else {
+        d.mantissa.to_u64()
+    }
+
+    let digits: [u8; 20] = [0u8; 20]
+    let count: u64 = 0
+    if abs_val == 0 {
+        digits[0] = '0'
+        count = 1
+    } else {
+        let rem: u64 = abs_val
+        while rem > 0 {
+            let digit: u8 = (rem % 10).to_u8() + '0'
+            digits[count] = digit
+            count += 1
+            rem /= 10
+        }
+    }
+
+    if is_neg {
+        out.push_byte('-')
+    }
+    let sc: u64 = d.scale.to_u64()
+    if sc == 0 {
+        for i in 0..count {
+            out.push_byte(digits[count - 1 - i])
+        }
+    } else if count <= sc {
+        out.push_byte('0')
+        out.push_byte('.')
+        let zeros: u64 = sc - count
+        for _ in 0..zeros {
+            out.push_byte('0')
+        }
+        for i in 0..count {
+            out.push_byte(digits[count - 1 - i])
+        }
+    } else {
+        let int_len: u64 = count - sc
+        for i in 0..int_len {
+            out.push_byte(digits[count - 1 - i])
+        }
+        out.push_byte('.')
+        for j in 0..sc {
+            out.push_byte(digits[sc - 1 - j])
+        }
+    }
+}
+
+/// Formats `Decimal` into its exact decimal string (e.g. `"185.425"`, `"-0.0050"`, `"42"`).
+pub fn Decimal.format(d: Decimal) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+    d.write_to(mut out)
+    out.to_str() ?? "0"
+}
+
+impl std.Show for Decimal {
+    pub fn show(d: Decimal, mut out: str) {
+        out.push(d.format())
+    }
+}
+
+/// A single tag/value pair inside a FIX message body.
+@derive(Eq, Show)
+pub struct FixField {
+    pub tag: u32
+    pub value: str
+}
+
+/// Generic FIX message containing envelope version, `MsgType` (tag `35`), and body fields.
+@derive(Eq, Show)
+pub struct FixMessage {
+    pub version: FixVersion
+    pub msg_type: str
+    pub fields: Vec<FixField>
+}
+
+/// Creates an empty `FixMessage` for a protocol version and `MsgType` (tag `35`).
+pub fn FixMessage.new(version: FixVersion, msg_type: str) -> FixMessage {
+    FixMessage {
+        version,
+        msg_type: msg_type.clone(),
+        fields: [],
+    }
+}
+
+/// Returns the number of body fields (excluding envelope tags `8`, `9`, `35`, `10`).
+pub fn FixMessage.field_count(msg: FixMessage) -> u64 {
+    msg.fields.len()
+}
+
+/// Looks up the string value for a tag (`8`, `35`, or any body field).
+pub fn FixMessage.field_value(msg: FixMessage, tag: u32) -> Option<str> {
+    if tag == 8u32 {
+        return .Some(msg.version.begin_string())
+    }
+    if tag == 35u32 {
+        return .Some(msg.msg_type.clone())
+    }
+    for i in 0..msg.fields.len() {
+        if msg.fields[i].tag == tag {
+            return .Some(msg.fields[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Appends a validated body field to `msg`, rejecting envelope tags (`8`, `9`, `10`, `35`),
+/// tag `0`, duplicate tags, invalid values, and field counts exceeding `MAX_FIX_FIELDS`.
+pub fn FixMessage.add_field(mut msg: FixMessage, tag: u32, value: str) fails { Error } {
+    if tag == 0u32 {
+        fail Error.InvalidTagNumber
+    }
+    if tag == 8u32 || tag == 9u32 || tag == 10u32 || tag == 35u32 {
+        fail Error.DuplicateTag
+    }
+    // 4 envelope tags (8, 9, 35, 10) + body fields must not exceed MAX_FIX_FIELDS.
+    if msg.fields.len() + 4 >= MAX_FIX_FIELDS {
+        fail Error.MaxFieldsExceeded
+    }
+    validate_fix_value_str(value)?
+    for i in 0..msg.fields.len() {
+        if msg.fields[i].tag == tag {
+            fail Error.DuplicateTag
+        }
+    }
+    msg.fields.push(FixField { tag, value: value.clone() })
+}
+
+/// Validates that a FIX value string is non-empty printable ASCII (`0x20..=0x7E`, no SOH/control/non-ASCII).
+pub fn validate_fix_value_str(s: str) fails { Error } {
+    let b: [u8] = s
+    validate_fix_value_bytes(b)?
+}
+
+/// Validates that a FIX value byte slice is non-empty printable ASCII (`0x20..=0x7E`).
+pub fn validate_fix_value_bytes(b: [u8]) fails { Error } {
+    if b.len() == 0 {
+        fail Error.InvalidField
+    }
+    for i in 0..b.len() {
+        if b[i] < 0x20u8 || b[i] > 0x7Eu8 {
+            fail Error.InvalidField
+        }
+    }
+}
+
+/// Order side (FIX tag `54=Side`).
+@derive(Copy, Eq, Hash, Show)
+pub enum Side {
+    Buy
+    Sell
+}
+
+pub fn Side.wire_code(s: Side) -> str {
+    match s {
+        .Buy => "1"
+        .Sell => "2"
+    }
+}
+
+pub fn Side.parse(s: str) -> Side fails { Error } {
+    if s == "1" {
+        Side.Buy
+    } else if s == "2" {
+        Side.Sell
+    } else {
+        fail Error.InvalidField
+    }
+}
+
+/// Order type (FIX tag `40=OrdType`).
+@derive(Copy, Eq, Hash, Show)
+pub enum OrdType {
+    Market
+    Limit
+}
+
+pub fn OrdType.wire_code(t: OrdType) -> str {
+    match t {
+        .Market => "1"
+        .Limit => "2"
+    }
+}
+
+pub fn OrdType.parse(s: str) -> OrdType fails { Error } {
+    if s == "1" {
+        OrdType.Market
+    } else if s == "2" {
+        OrdType.Limit
+    } else {
+        fail Error.InvalidField
+    }
+}
+
+/// Order time-in-force (FIX tag `59=TimeInForce`).
+@derive(Copy, Eq, Hash, Show)
+pub enum TimeInForce {
+    Day
+    GoodTillCancel
+    ImmediateOrCancel
+    FillOrKill
+}
+
+pub fn TimeInForce.wire_code(tif: TimeInForce) -> str {
+    match tif {
+        .Day => "0"
+        .GoodTillCancel => "1"
+        .ImmediateOrCancel => "3"
+        .FillOrKill => "4"
+    }
+}
+
+pub fn TimeInForce.parse(s: str) -> TimeInForce fails { Error } {
+    if s == "0" {
+        TimeInForce.Day
+    } else if s == "1" {
+        TimeInForce.GoodTillCancel
+    } else if s == "3" {
+        TimeInForce.ImmediateOrCancel
+    } else if s == "4" {
+        TimeInForce.FillOrKill
+    } else {
+        fail Error.InvalidField
+    }
+}
+
+/// Execution report type (FIX tag `150=ExecType`).
+@derive(Copy, Eq, Hash, Show)
+pub enum ExecType {
+    New
+    Canceled
+    Rejected
+    Trade
+}
+
+pub fn ExecType.wire_code(et: ExecType) -> str {
+    match et {
+        .New => "0"
+        .Canceled => "4"
+        .Rejected => "8"
+        .Trade => "F"
+    }
+}
+
+pub fn ExecType.parse(s: str) -> ExecType fails { Error } {
+    if s == "0" {
+        ExecType.New
+    } else if s == "4" {
+        ExecType.Canceled
+    } else if s == "8" {
+        ExecType.Rejected
+    } else if s == "F" {
+        ExecType.Trade
+    } else {
+        fail Error.InvalidField
+    }
+}
+
+/// Order status (FIX tag `39=OrdStatus`).
+@derive(Copy, Eq, Hash, Show)
+pub enum OrdStatus {
+    New
+    PartiallyFilled
+    Filled
+    Canceled
+    Rejected
+}
+
+pub fn OrdStatus.wire_code(st: OrdStatus) -> str {
+    match st {
+        .New => "0"
+        .PartiallyFilled => "1"
+        .Filled => "2"
+        .Canceled => "4"
+        .Rejected => "8"
+    }
+}
+
+pub fn OrdStatus.parse(s: str) -> OrdStatus fails { Error } {
+    if s == "0" {
+        OrdStatus.New
+    } else if s == "1" {
+        OrdStatus.PartiallyFilled
+    } else if s == "2" {
+        OrdStatus.Filled
+    } else if s == "4" {
+        OrdStatus.Canceled
+    } else if s == "8" {
+        OrdStatus.Rejected
+    } else {
+        fail Error.InvalidField
+    }
+}
+
+/// Standard FIX session header fields carried by typed domain messages.
+@derive(Eq, Show)
+pub struct FixHeader {
+    pub version: FixVersion
+    pub sender_comp_id: str
+    pub target_comp_id: str
+    pub msg_seq_num: u64
+    pub sending_time: str
+    pub poss_dup: bool
+}
+
+/// Typed FIX `NewOrderSingle` (`35=D`).
+@derive(Eq, Show)
+pub struct NewOrderSingle {
+    pub header: FixHeader
+    pub cl_ord_id: str
+    pub symbol: str
+    pub side: Side
+    pub transact_time: str
+    pub order_qty: Decimal
+    pub ord_type: OrdType
+    pub price: Option<Decimal>
+    pub time_in_force: Option<TimeInForce>
+}
+
+/// Typed FIX `ExecutionReport` (`35=8`).
+@derive(Eq, Show)
+pub struct ExecutionReport {
+    pub header: FixHeader
+    pub order_id: str
+    pub exec_id: str
+    pub cl_ord_id: Option<str>
+    pub exec_type: ExecType
+    pub ord_status: OrdStatus
+    pub symbol: str
+    pub side: Side
+    pub leaves_qty: Decimal
+    pub cum_qty: Decimal
+    pub avg_px: Decimal
+    pub last_qty: Option<Decimal>
+    pub last_px: Option<Decimal>
+}
+
+/// Typed FIX `OrderCancelRequest` (`35=F`).
+@derive(Eq, Show)
+pub struct OrderCancelRequest {
+    pub header: FixHeader
+    pub orig_cl_ord_id: str
+    pub cl_ord_id: str
+    pub symbol: str
+    pub side: Side
+    pub transact_time: str
+    pub order_qty: Option<Decimal>
+}
+
+/// Typed FIX `Heartbeat` (`35=0`).
+@derive(Eq, Show)
+pub struct Heartbeat {
+    pub header: FixHeader
+    pub test_req_id: Option<str>
+}
+
+/// Typed FIX `Logon` (`35=A`).
+@derive(Eq, Show)
+pub struct Logon {
+    pub header: FixHeader
+    pub encrypt_method: u32
+    pub heart_bt_int: u32
+    pub reset_seq_num_flag: bool
+    pub default_appl_ver_id: Option<str>
+}

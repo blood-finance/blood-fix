@@ -1,0 +1,864 @@
+namespace blood_fix
+
+// =============================================================================
+// Helpers
+// =============================================================================
+
+priv fn raw_frame(begin_str: str, body: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 32)
+    out.push_str("8=")
+    out.push_str(begin_str)
+    out.push_byte(SOH)
+    out.push_str("9=")
+    out.push_u64(body.len())
+    out.push_byte(SOH)
+    out.push_str(body)
+    let cs: u64 = compute_checksum(out).to_u64()
+    out.push_str("10=")
+    out.push_byte((cs / 100).to_u8() + '0')
+    out.push_byte(((cs / 10) % 10).to_u8() + '0')
+    out.push_byte((cs % 10).to_u8() + '0')
+    out.push_byte(SOH)
+    out.into_vec()
+}
+
+priv fn sample_header(version: FixVersion, seq: u64, poss_dup: bool) -> FixHeader {
+    FixHeader {
+        version,
+        sender_comp_id: "CLIENT1",
+        target_comp_id: "BROKER1",
+        msg_seq_num: seq,
+        sending_time: "20261229-20:45:00.123",
+        poss_dup,
+    }
+}
+
+priv fn sample_nos() -> NewOrderSingle {
+    NewOrderSingle {
+        header: sample_header(FixVersion.Fix44, 42, false),
+        cl_ord_id: "ORD-20261229-0001",
+        symbol: "AAPL",
+        side: Side.Buy,
+        transact_time: "20261229-20:45:00.123",
+        order_qty: Decimal { mantissa: 10000i64, scale: 2u8 },
+        ord_type: OrdType.Limit,
+        price: .Some(Decimal { mantissa: 1854250i64, scale: 4u8 }),
+        time_in_force: .Some(TimeInForce.Day),
+    }
+}
+
+// =============================================================================
+// 1. Decimal Fixed-Point Arithmetic & Boundary Tests (Zero Floats)
+// =============================================================================
+
+test "Decimal parsing, formatting, scale bounds, and i64 MIN/MAX boundaries" {
+    // Zero and signed zero canonicalization
+    let z0: Decimal = parse_decimal("0")?
+    assert z0 == Decimal { mantissa: 0i64, scale: 0u8 }
+    assert z0.format() == "0" && "${z0}" == "0"
+    assert !z0.is_positive() && z0.is_non_negative()
+
+    let z2: Decimal = parse_decimal("-0.00")?
+    assert z2 == Decimal { mantissa: 0i64, scale: 2u8 }
+    assert z2.format() == "0.00"
+    assert !z2.is_positive() && z2.is_non_negative()
+
+    // Positive, negative, small fractional, integer, exact trailing zeros preserved
+    let d1: Decimal = Decimal.parse("185.4250")?
+    assert d1 == Decimal { mantissa: 1854250i64, scale: 4u8 }
+    assert d1.format() == "185.4250" && d1.is_positive() && d1.is_non_negative()
+
+    let d2: Decimal = parse_decimal("-0.0005")?
+    assert d2 == Decimal { mantissa: -5i64, scale: 4u8 }
+    assert d2.format() == "-0.0005" && !d2.is_positive() && !d2.is_non_negative()
+
+    let d3: Decimal = parse_decimal("0.5")?
+    assert d3 == Decimal { mantissa: 5i64, scale: 1u8 }
+    assert d3.format() == "0.5"
+
+    let d4: Decimal = parse_decimal("-42")?
+    assert d4 == Decimal { mantissa: -42i64, scale: 0u8 }
+    assert d4.format() == "-42"
+
+    let d5: Decimal = parse_decimal("1.005")?
+    assert d5 == Decimal { mantissa: 1005i64, scale: 3u8 }
+    assert d5.format() == "1.005"
+
+    // Exact scale = 18 boundary (MAX_DECIMAL_SCALE)
+    let d18: Decimal = parse_decimal("0.000000000000000001")?
+    assert d18 == Decimal { mantissa: 1i64, scale: 18u8 }
+    assert d18.format() == "0.000000000000000001"
+    assert Decimal.new(1i64, 18u8)? == d18
+    assert (try Decimal.new(1i64, 19u8)) == .Err(Error.InvalidDecimal)
+    assert (try parse_decimal("0.0000000000000000001")) == .Err(Error.InvalidDecimal)
+
+    // Exact i64 MAX and MIN boundaries (unscaled and scaled)
+    let max_i: Decimal = parse_decimal("9223372036854775807")?
+    assert max_i == Decimal { mantissa: std.i64.MAX, scale: 0u8 }
+    assert max_i.format() == "9223372036854775807"
+
+    let min_i: Decimal = parse_decimal("-9223372036854775808")?
+    assert min_i == Decimal { mantissa: std.i64.MIN, scale: 0u8 }
+    assert min_i.format() == "-9223372036854775808"
+
+    let max_s: Decimal = parse_decimal("9.223372036854775807")?
+    assert max_s == Decimal { mantissa: std.i64.MAX, scale: 18u8 }
+    assert max_s.format() == "9.223372036854775807"
+
+    let min_s: Decimal = parse_decimal("-9.223372036854775808")?
+    assert min_s == Decimal { mantissa: std.i64.MIN, scale: 18u8 }
+    assert min_s.format() == "-9.223372036854775808"
+
+    // Exact +1 / -1 overflows beyond i64 range & u64 overflow
+    assert (try parse_decimal("9223372036854775808")) == .Err(Error.InvalidDecimal)
+    assert (try parse_decimal("-9223372036854775809")) == .Err(Error.InvalidDecimal)
+    assert (try parse_decimal("99999999999999999999")) == .Err(Error.InvalidDecimal)
+    assert (try parse_decimal("18446744073709551616")) == .Err(Error.InvalidDecimal)
+
+    // Invalid decimal syntax
+    let bad: Vec<str> = [
+        "", "-", "+", "+1.0", ".", "-.", ".5", "-.5", "5.", "1.2.3",
+        "1e5", "1E5", " 1.0", "1.0 ", "1/2", "1:2", "abc", "--1",
+    ]
+    for s in bad {
+        assert (try parse_decimal(s)) == .Err(Error.InvalidDecimal)
+    }
+}
+
+// =============================================================================
+// 2. FIX 4.2 / 4.4 / FIXT.1.1 Envelope, BodyLength, CheckSum & Framing Tests
+// =============================================================================
+
+test "FIX 4.2, 4.4, FIXT.1.1 versions, exact envelope ordering, BodyLength, and CheckSum" {
+    assert FixVersion.parse("FIX.4.2")? == FixVersion.Fix42
+    assert FixVersion.parse("FIX.4.4")? == FixVersion.Fix44
+    assert FixVersion.parse("FIXT.1.1")? == FixVersion.FixT11
+    assert FixVersion.Fix42.begin_string() == "FIX.4.2"
+    assert FixVersion.Fix44.begin_string() == "FIX.4.4"
+    assert FixVersion.FixT11.begin_string() == "FIXT.1.1"
+    assert (try FixVersion.parse("FIX.4.0")) == .Err(Error.InvalidBeginString)
+    assert (try FixVersion.parse("FIX.5.0")) == .Err(Error.InvalidBeginString)
+    assert (try FixVersion.parse("FIX.4.40")) == .Err(Error.InvalidBeginString)
+    assert (try FixVersion.parse("FIXT.1.2")) == .Err(Error.InvalidBeginString)
+
+    // Minimal valid frames across all 3 versions
+    for ver in [FixVersion.Fix42, FixVersion.Fix44, FixVersion.FixT11] {
+        let m: FixMessage = FixMessage.new(ver, "0")
+        m.add_field(49u32, "SND")?
+        m.add_field(56u32, "TGT")?
+        m.add_field(34u32, "1")?
+        m.add_field(52u32, "20261229-00:00:00")?
+        assert m.field_count() == 4
+        assert m.field_value(8u32) == .Some(ver.begin_string())
+        assert m.field_value(35u32) == .Some("0")
+        assert m.field_value(49u32) == .Some("SND")
+        assert m.field_value(999u32) == .None
+
+        let wire: Vec<u8> = encode(m)?
+        let dec: FixMessage = decode(wire)?
+        assert dec == m
+    }
+
+    // Check exact checksum mod-256 calculation including leading-zero padding ("000".."255")
+    let sample_wire: Vec<u8> = encode_new_order_single(sample_nos())?
+    let cs_start: u64 = sample_wire.len() - 7
+    assert sample_wire[cs_start] == '1' && sample_wire[cs_start + 1] == '0' && sample_wire[cs_start + 2] == '='
+    assert sample_wire[sample_wire.len() - 1] == SOH
+    let expected_cs: u8 = compute_checksum(sample_wire[0..cs_start])
+    let parsed_cs: u64 = (sample_wire[cs_start + 3] - '0').to_u64() * 100
+        + (sample_wire[cs_start + 4] - '0').to_u64() * 10
+        + (sample_wire[cs_start + 5] - '0').to_u64()
+    assert parsed_cs == expected_cs.to_u64()
+
+    // Exact prefix truncation at EVERY offset 0..sample_wire.len() -> Truncated
+    for cut in 0..sample_wire.len() {
+        assert (try decode(sample_wire[0..cut])) == .Err(Error.Truncated)
+    }
+
+    // Trailing garbage after valid 10=XXX\x01 -> InvalidField
+    let with_garbage: Vec<u8> = sample_wire.clone()
+    with_garbage.push('X')
+    assert (try decode(with_garbage)) == .Err(Error.InvalidField)
+    let with_soh: Vec<u8> = sample_wire.clone()
+    with_soh.push(SOH)
+    assert (try decode(with_soh)) == .Err(Error.InvalidField)
+
+    // Corrupted checksum digits -> ChecksumMismatch
+    let bad_cs: Vec<u8> = sample_wire.clone()
+    let d2_idx: u64 = bad_cs.len() - 2
+    bad_cs[d2_idx] = if bad_cs[d2_idx] == '9' { '0' } else { bad_cs[d2_idx] + 1u8 }
+    assert (try decode(bad_cs)) == .Err(Error.ChecksumMismatch)
+
+    // Non-digit checksum characters ('/', ':', 'A') and missing final SOH
+    let bad_cs_chars: Vec<u8> = ['/', ':', 'A']
+    for bad_ch in bad_cs_chars {
+        let b1: Vec<u8> = sample_wire.clone()
+        b1[cs_start + 3] = bad_ch
+        assert (try decode(b1)) == .Err(Error.ChecksumMismatch)
+        let b2: Vec<u8> = sample_wire.clone()
+        b2[cs_start + 4] = bad_ch
+        assert (try decode(b2)) == .Err(Error.ChecksumMismatch)
+        let b3: Vec<u8> = sample_wire.clone()
+        b3[cs_start + 5] = bad_ch
+        assert (try decode(b3)) == .Err(Error.ChecksumMismatch)
+    }
+    let bad_end: Vec<u8> = sample_wire.clone()
+    bad_end[bad_end.len() - 1] = ' '
+    assert (try decode(bad_end)) == .Err(Error.ChecksumMismatch)
+
+    // Envelope order enforcement: 8 first, 9 second, 35 third, 10 last
+    assert (try decode(b"9=5\x018=FIX.4.4\x0135=0\x0110=000\x01")) == .Err(Error.InvalidBeginString)
+    assert (try decode(b"99=FIX.4.4\x019=5\x0135=0\x0110=000\x01")) == .Err(Error.InvalidBeginString)
+    assert (try decode(b"8=FIX.4.4\x0135=0\x019=5\x0110=000\x01")) == .Err(Error.BodyLengthMismatch)
+    assert (try decode(b"8=FIX.4.4\x0199=5\x0135=0\x0110=000\x01")) == .Err(Error.BodyLengthMismatch)
+    assert (try decode(b"8=FIX.4.4\x019=abc\x0135=0\x0110=000\x01")) == .Err(Error.BodyLengthMismatch)
+    assert (try decode(b"8=FIX.4.4\x019=0\x0110=000\x01")) == .Err(Error.BodyLengthMismatch)
+    // Remaining == 7 bytes after tag 9 (no body before trailer) -> Truncated vs BodyLengthMismatch
+    assert (try decode(b"8=FIX.4.4\x019=5\x0110=000\x01")) == .Err(Error.Truncated)
+    // Valid BodyLength & CheckSum, but first body tag is 49 instead of 35 -> MissingRequiredTag
+    let wrong_third: Vec<u8> = raw_frame("FIX.4.4", "49=SND\x0135=0\x01")
+    assert (try decode(wrong_third)) == .Err(Error.MissingRequiredTag)
+    // Overstated & understated BodyLength with intact 10=XXX\x01 trailer -> BodyLengthMismatch
+    assert (try decode(b"8=FIX.4.4\x019=6\x0135=0\x0110=000\x01")) == .Err(Error.BodyLengthMismatch)
+    assert (try decode(b"8=FIX.4.4\x019=99\x0135=0\x0110=000\x01")) == .Err(Error.BodyLengthMismatch)
+    assert (try decode(b"8=FIX.4.4\x019=4\x0135=0\x0110=000\x01")) == .Err(Error.BodyLengthMismatch)
+    assert (try decode(b"8=FIX.4.4\x019=5\x0135=0\x0199=000\x01")) == .Err(Error.BodyLengthMismatch)
+    assert (try decode(b"8=FIX.4.4\x019=5\x0135=0X10=000\x01")) == .Err(Error.BodyLengthMismatch)
+    assert (try decode(b"8=FIX.4.4\x019=5\x0135=0\x0119=000\x01")) == .Err(Error.BodyLengthMismatch)
+    assert (try decode(b"8=FIX.4.4\x019=5\x0135=0\x0110X000\x01")) == .Err(Error.BodyLengthMismatch)
+    // Understated BodyLength pointing at non-trailer bytes with extra trailing bytes -> BodyLengthMismatch
+    assert (try decode(b"8=FIX.4.4\x019=5\x0135=0\x0199=1\x0110=000\x01")) == .Err(Error.BodyLengthMismatch)
+    assert (try decode(b"8=FIX.4.4\x019=5\x0135=0\x0119=123\x01X")) == .Err(Error.BodyLengthMismatch)
+    assert (try decode(b"8=FIX.4.4\x019=5\x0135=0\x0110X123\x01X")) == .Err(Error.BodyLengthMismatch)
+    assert (try decode(b"8=FIX.4.4\x019=5\x0135=0\x0110=123XX")) == .Err(Error.BodyLengthMismatch)
+}
+
+// =============================================================================
+// 3. Duplicate Tags, Tag/Value Validation & Resource Limit Boundary Tests
+// =============================================================================
+
+test "duplicate tags, tag syntax, printable ASCII values, and MAX_FIX_FIELDS / MAX_FIX_BYTES limits" {
+    // Duplicate body tag < 1024 (bitset path) and >= 1024 (linear scan path)
+    let dup_low: Vec<u8> = raw_frame("FIX.4.4", "35=0\x0155=AAPL\x0155=MSFT\x01")
+    assert (try decode(dup_low)) == .Err(Error.DuplicateTag)
+
+    let dup_high: Vec<u8> = raw_frame("FIX.4.4", "35=0\x015000=A\x015000=B\x01")
+    assert (try decode(dup_high)) == .Err(Error.DuplicateTag)
+
+    // Envelope tags repeated in body (8, 9, 10, 35) -> DuplicateTag
+    for env_body in [
+        "35=0\x018=FIX.4.4\x01",
+        "35=0\x019=5\x01",
+        "35=0\x0110=000\x01",
+        "35=0\x0135=A\x01",
+    ] {
+        assert (try decode(raw_frame("FIX.4.4", env_body))) == .Err(Error.DuplicateTag)
+    }
+
+    // Invalid tags: empty, 0, leading zero, non-digit, u32 overflow
+    for bad_body in [
+        "35=0\x01=VAL\x01",
+        "35=0\x010=VAL\x01",
+        "35=0\x01055=AAPL\x01",
+        "35=0\x015A=AAPL\x01",
+        "35=0\x014294967296=BIG\x01",
+    ] {
+        assert (try decode(raw_frame("FIX.4.4", bad_body))) == .Err(Error.InvalidTagNumber)
+    }
+    // Max valid u32 tag 4294967295 succeeds!
+    let max_tag_wire: Vec<u8> = raw_frame("FIX.4.4", "35=0\x014294967295=OK\x01")
+    let max_tag_msg: FixMessage = decode(max_tag_wire)?
+    assert max_tag_msg.field_value(4294967295u32) == .Some("OK")
+
+    // Missing '=', empty value, control bytes (0x00, 0x1F, 0x7F, \r, \n), non-ASCII (0x80, 0xFF)
+    assert (try decode(raw_frame("FIX.4.4", "35=0\x0155AAPL\x01"))) == .Err(Error.InvalidField)
+    assert (try decode(raw_frame("FIX.4.4", "35=0\x0155=\x01"))) == .Err(Error.InvalidField)
+    assert (try decode(raw_frame("FIX.4.4", "35=0\x0158=A\nB\x01"))) == .Err(Error.InvalidField)
+    assert (try decode(raw_frame("FIX.4.4", "35=0\x0158=A\rB\x01"))) == .Err(Error.InvalidField)
+    assert (try decode(raw_frame("FIX.4.4", "35=0\x0158=A\x1FB\x01"))) == .Err(Error.InvalidField)
+    assert (try decode(raw_frame("FIX.4.4", "35=0\x0158=A\x7FB\x01"))) == .Err(Error.InvalidField)
+    // Non-ASCII byte 0x80 inside value
+    let non_ascii_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    non_ascii_body.push_str("35=0\x0158=A")
+    non_ascii_body.push_byte(0x80u8)
+    non_ascii_body.push_byte(SOH)
+    let non_ascii_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    non_ascii_wire.push_str("8=FIX.4.4\x019=")
+    non_ascii_wire.push_u64(non_ascii_body.len())
+    non_ascii_wire.push_byte(SOH)
+    non_ascii_wire.push_bytes(non_ascii_body)
+    let cs_na: u64 = compute_checksum(non_ascii_wire).to_u64()
+    non_ascii_wire.push_str("10=")
+    non_ascii_wire.push_byte((cs_na / 100).to_u8() + '0')
+    non_ascii_wire.push_byte(((cs_na / 10) % 10).to_u8() + '0')
+    non_ascii_wire.push_byte((cs_na % 10).to_u8() + '0')
+    non_ascii_wire.push_byte(SOH)
+    assert (try decode(non_ascii_wire)) == .Err(Error.InvalidField)
+
+    // Printable ASCII boundaries 0x20 (' ') and 0x7E ('~') and '=' inside value succeed!
+    let ok_chars: FixMessage = decode(raw_frame("FIX.4.4", "35=0\x0158= A=B~ \x01"))?
+    assert ok_chars.field_value(58u32) == .Some(" A=B~ ")
+
+    // FixMessage.add_field and encode validation
+    let m_bad: FixMessage = FixMessage.new(FixVersion.Fix44, "0")
+    assert (try m_bad.add_field(0u32, "X")) == .Err(Error.InvalidTagNumber)
+    assert (try m_bad.add_field(8u32, "FIX.4.4")) == .Err(Error.DuplicateTag)
+    assert (try m_bad.add_field(9u32, "10")) == .Err(Error.DuplicateTag)
+    assert (try m_bad.add_field(10u32, "000")) == .Err(Error.DuplicateTag)
+    assert (try m_bad.add_field(35u32, "0")) == .Err(Error.DuplicateTag)
+    assert (try m_bad.add_field(55u32, "")) == .Err(Error.InvalidField)
+    m_bad.add_field(55u32, "AAPL")?
+    assert (try m_bad.add_field(55u32, "MSFT")) == .Err(Error.DuplicateTag)
+
+    // Direct struct construction bypassing add_field is still rejected by encode()
+    let direct_dup_low: FixMessage = FixMessage {
+        version: FixVersion.Fix44,
+        msg_type: "0",
+        fields: [FixField { tag: 55u32, value: "A" }, FixField { tag: 55u32, value: "B" }],
+    }
+    assert (try encode(direct_dup_low)) == .Err(Error.DuplicateTag)
+    let direct_dup_high: FixMessage = FixMessage {
+        version: FixVersion.Fix44,
+        msg_type: "0",
+        fields: [FixField { tag: 5000u32, value: "A" }, FixField { tag: 5000u32, value: "B" }],
+    }
+    assert (try encode(direct_dup_high)) == .Err(Error.DuplicateTag)
+    let direct_zero: FixMessage = FixMessage {
+        version: FixVersion.Fix44,
+        msg_type: "0",
+        fields: [FixField { tag: 0u32, value: "A" }],
+    }
+    assert (try encode(direct_zero)) == .Err(Error.InvalidTagNumber)
+
+    // Exact MAX_FIX_FIELDS = 256 boundary (4 envelope + 252 body = 256 ok; 253 body = 257 fails)
+    let max_fields_msg: FixMessage = FixMessage.new(FixVersion.Fix44, "0")
+    for k in 0..252 {
+        let tag: u32 = (1000 + k).to_u32()
+        max_fields_msg.add_field(tag, "V")?
+    }
+    assert (try max_fields_msg.add_field(9999u32, "V")) == .Err(Error.MaxFieldsExceeded)
+    let wire_256: Vec<u8> = encode(max_fields_msg)?
+    assert decode(wire_256)?.field_count() == 252
+
+    // 257 fields fails on both encode and decode
+    let over_fields: FixMessage = FixMessage {
+        version: FixVersion.Fix44,
+        msg_type: "0",
+        fields: max_fields_msg.fields.clone(),
+    }
+    over_fields.fields.push(FixField { tag: 9999u32, value: "V" })
+    assert (try encode(over_fields)) == .Err(Error.MaxFieldsExceeded)
+
+    let body_257: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    body_257.push_str("35=0\x01")
+    for k in 0..253 {
+        body_257.push_u64(1000 + k)
+        body_257.push_str("=V\x01")
+    }
+    let body_257_str: str = body_257.into_str() ?? ""
+    assert (try decode(raw_frame("FIX.4.4", body_257_str))) == .Err(Error.MaxFieldsExceeded)
+
+    // Exact MAX_FIX_BYTES = 65_536 boundary
+    // Header "8=FIX.4.4\x01" (10B) + "9=65511\x01" (8B) + "35=0\x01" (5B) + "58=" (3B) + payload + "\x01" (1B) + "10=XXX\x01" (7B)
+    // Total = 10 + 8 + 5 + 3 + payload + 1 + 7 = 34 + payload -> exact 65536 when payload = 65502!
+    let big_val: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_503)
+    for _ in 0..65_502 {
+        big_val.push_byte('A')
+    }
+    let big_str_ok: str = big_val.to_str() ?? ""
+    let m_big_ok: FixMessage = FixMessage.new(FixVersion.Fix44, "0")
+    m_big_ok.add_field(58u32, big_str_ok)?
+    let wire_exact_max: Vec<u8> = encode(m_big_ok)?
+    assert wire_exact_max.len() == MAX_FIX_BYTES
+    assert decode(wire_exact_max)?.field_value(58u32) == .Some(big_str_ok)
+
+    // 65,537 bytes fails MaxBytesExceeded on both encode and decode!
+    big_val.push_byte('A')
+    let big_str_over: str = big_val.into_str() ?? ""
+    let m_big_over: FixMessage = FixMessage.new(FixVersion.Fix44, "0")
+    m_big_over.add_field(58u32, big_str_over)?
+    assert (try encode(m_big_over)) == .Err(Error.MaxBytesExceeded)
+
+    let wire_over: Vec<u8> = wire_exact_max.clone()
+    wire_over.push('X')
+    assert wire_over.len() == MAX_FIX_BYTES + 1
+    assert (try decode(wire_over)) == .Err(Error.MaxBytesExceeded)
+}
+
+// =============================================================================
+// 4. All 5 Typed Domain Message Roundtrip & Validation Tests
+// =============================================================================
+
+test "typed NewOrderSingle (35=D) roundtrips and negative validations" {
+    // Limit order with TimeInForce & PossDup=false
+    let nos: NewOrderSingle = sample_nos()
+    let wire: Vec<u8> = encode_new_order_single(nos)?
+    assert decode_new_order_single(wire)? == nos
+
+    // Market order (no Price), Sell side, all TimeInForce variants, PossDup=true
+    for tif in [TimeInForce.Day, TimeInForce.GoodTillCancel, TimeInForce.ImmediateOrCancel, TimeInForce.FillOrKill] {
+        let mkt: NewOrderSingle = NewOrderSingle {
+            header: sample_header(FixVersion.Fix42, 7, true),
+            cl_ord_id: "MKT-1",
+            symbol: "MSFT",
+            side: Side.Sell,
+            transact_time: "20261229-20:45:01.000",
+            order_qty: Decimal { mantissa: 50i64, scale: 0u8 },
+            ord_type: OrdType.Market,
+            price: .None,
+            time_in_force: .Some(tif),
+        }
+        let w: Vec<u8> = encode_new_order_single(mkt)?
+        assert decode_new_order_single(w)? == mkt
+    }
+
+    // Negative validations: non-positive qty, Limit missing Price, seq 0, scale 18 vs 19, wrong MsgType, invalid enums
+    let max_scale_nos: NewOrderSingle = NewOrderSingle {
+        header: sample_header(FixVersion.Fix44, 1, false),
+        cl_ord_id: "O1",
+        symbol: "AAPL",
+        side: Side.Buy,
+        transact_time: "20261229-20:45:00",
+        order_qty: Decimal { mantissa: 1i64, scale: 18u8 },
+        ord_type: OrdType.Market,
+        price: .None,
+        time_in_force: .None,
+    }
+    assert decode_new_order_single(encode_new_order_single(max_scale_nos)?)? == max_scale_nos
+    let bad_scale_nos: NewOrderSingle = NewOrderSingle {
+        header: sample_header(FixVersion.Fix44, 1, false),
+        cl_ord_id: "O1",
+        symbol: "AAPL",
+        side: Side.Buy,
+        transact_time: "20261229-20:45:00",
+        order_qty: Decimal { mantissa: 1i64, scale: 19u8 },
+        ord_type: OrdType.Market,
+        price: .None,
+        time_in_force: .None,
+    }
+    assert (try encode_new_order_single(bad_scale_nos)) == .Err(Error.InvalidDecimal)
+
+    let bad_qty: NewOrderSingle = NewOrderSingle {
+        header: sample_header(FixVersion.Fix44, 1, false),
+        cl_ord_id: "O1",
+        symbol: "AAPL",
+        side: Side.Buy,
+        transact_time: "20261229-20:45:00",
+        order_qty: Decimal { mantissa: 0i64, scale: 0u8 },
+        ord_type: OrdType.Market,
+        price: .None,
+        time_in_force: .None,
+    }
+    assert (try encode_new_order_single(bad_qty)) == .Err(Error.InvalidField)
+
+    let bad_limit: NewOrderSingle = NewOrderSingle {
+        header: sample_header(FixVersion.Fix44, 1, false),
+        cl_ord_id: "O1",
+        symbol: "AAPL",
+        side: Side.Buy,
+        transact_time: "20261229-20:45:00",
+        order_qty: Decimal { mantissa: 10i64, scale: 0u8 },
+        ord_type: OrdType.Limit,
+        price: .None,
+        time_in_force: .None,
+    }
+    assert (try encode_new_order_single(bad_limit)) == .Err(Error.MissingRequiredTag)
+
+    let bad_seq: NewOrderSingle = NewOrderSingle {
+        header: sample_header(FixVersion.Fix44, 0, false),
+        cl_ord_id: "O1",
+        symbol: "AAPL",
+        side: Side.Buy,
+        transact_time: "20261229-20:45:00",
+        order_qty: Decimal { mantissa: 10i64, scale: 0u8 },
+        ord_type: OrdType.Market,
+        price: .None,
+        time_in_force: .None,
+    }
+    assert (try encode_new_order_single(bad_seq)) == .Err(Error.InvalidField)
+
+    // Wire-level typed errors
+    assert (try decode_new_order_single(raw_frame("FIX.4.4", "35=0\x0149=A\x0156=B\x0134=1\x0152=T\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_new_order_single(raw_frame("FIX.4.4", "35=D\x0149=A\x0156=B\x0134=1\x0152=T\x0111=C\x0155=X\x0154=9\x0160=T\x0138=1\x0140=1\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_new_order_single(raw_frame("FIX.4.4", "35=D\x0149=A\x0156=B\x0134=1\x0152=T\x0111=C\x0155=X\x0154=1\x0160=T\x0138=0\x0140=1\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_new_order_single(raw_frame("FIX.4.4", "35=D\x0149=A\x0156=B\x0134=1\x0152=T\x0111=C\x0155=X\x0154=1\x0160=T\x0138=10\x0140=9\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_new_order_single(raw_frame("FIX.4.4", "35=D\x0149=A\x0156=B\x0134=1\x0152=T\x0111=C\x0155=X\x0154=1\x0160=T\x0138=10\x0140=2\x01"))) == .Err(Error.MissingRequiredTag)
+    assert (try decode_new_order_single(raw_frame("FIX.4.4", "35=D\x0149=A\x0156=B\x0134=1\x0152=T\x0111=C\x0155=X\x0154=1\x0160=T\x0138=10\x0140=1\x0159=9\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_new_order_single(raw_frame("FIX.4.4", "35=D\x0149=A\x0156=B\x0134=0\x0152=T\x0111=C\x0155=X\x0154=1\x0160=T\x0138=10\x0140=1\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_new_order_single(raw_frame("FIX.4.4", "35=D\x0149=A\x0156=B\x0134=1/\x0152=T\x0111=C\x0155=X\x0154=1\x0160=T\x0138=10\x0140=1\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_new_order_single(raw_frame("FIX.4.4", "35=D\x0149=A\x0156=B\x0134=1:\x0152=T\x0111=C\x0155=X\x0154=1\x0160=T\x0138=10\x0140=1\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_new_order_single(raw_frame("FIX.4.4", "35=D\x0149=A\x0156=B\x0134=1\x0152=T\x0143=X\x0111=C\x0155=X\x0154=1\x0160=T\x0138=10\x0140=1\x01"))) == .Err(Error.InvalidField)
+    // PossDupFlag=N decodes to false
+    let pd_n: NewOrderSingle = decode_new_order_single(raw_frame("FIX.4.4", "35=D\x0149=A\x0156=B\x0134=1\x0152=T\x0143=N\x0111=C\x0155=X\x0154=1\x0160=T\x0138=10\x0140=1\x01"))?
+    assert !pd_n.header.poss_dup
+}
+
+test "typed ExecutionReport (35=8), OrderCancelRequest (35=F), Heartbeat (35=0), and Logon (35=A) roundtrips" {
+    // 1. ExecutionReport covering all ExecType & OrdStatus variants
+    let er_full: ExecutionReport = ExecutionReport {
+        header: sample_header(FixVersion.Fix44, 10, false),
+        order_id: "EX-9001",
+        exec_id: "EXEC-1001",
+        cl_ord_id: .Some("ORD-20261229-0001"),
+        exec_type: ExecType.Trade,
+        ord_status: OrdStatus.PartiallyFilled,
+        symbol: "AAPL",
+        side: Side.Buy,
+        leaves_qty: Decimal { mantissa: 5000i64, scale: 2u8 },
+        cum_qty: Decimal { mantissa: 5000i64, scale: 2u8 },
+        avg_px: Decimal { mantissa: 1854000i64, scale: 4u8 },
+        last_qty: .Some(Decimal { mantissa: 5000i64, scale: 2u8 }),
+        last_px: .Some(Decimal { mantissa: 1854000i64, scale: 4u8 }),
+    }
+    assert decode_execution_report(encode_execution_report(er_full)?)? == er_full
+
+    let pairs: Vec<(ExecType, OrdStatus)> = [
+        (ExecType.New, OrdStatus.New),
+        (ExecType.Canceled, OrdStatus.Canceled),
+        (ExecType.Rejected, OrdStatus.Rejected),
+        (ExecType.Trade, OrdStatus.Filled),
+    ]
+    for p in pairs {
+        let (et, os) = p
+        let er: ExecutionReport = ExecutionReport {
+            header: sample_header(FixVersion.Fix42, 11, false),
+            order_id: "EX-2",
+            exec_id: "EXEC-2",
+            cl_ord_id: .None,
+            exec_type: et,
+            ord_status: os,
+            symbol: "BTCUSD",
+            side: Side.Sell,
+            leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 },
+            cum_qty: Decimal { mantissa: 10i64, scale: 0u8 },
+            avg_px: Decimal { mantissa: 0i64, scale: 0u8 },
+            last_qty: .None,
+            last_px: .None,
+        }
+        assert decode_execution_report(encode_execution_report(er)?)? == er
+    }
+
+    // ExecutionReport negative validations (encode & decode)
+    let er_neg_leaves: ExecutionReport = ExecutionReport {
+        header: sample_header(FixVersion.Fix44, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
+        exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        leaves_qty: Decimal { mantissa: -1i64, scale: 0u8 }, cum_qty: Decimal { mantissa: 0i64, scale: 0u8 },
+        avg_px: Decimal { mantissa: 0i64, scale: 0u8 }, last_qty: .None, last_px: .None,
+    }
+    assert (try encode_execution_report(er_neg_leaves)) == .Err(Error.InvalidField)
+    let er_neg_cum: ExecutionReport = ExecutionReport {
+        header: sample_header(FixVersion.Fix44, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
+        exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 }, cum_qty: Decimal { mantissa: -1i64, scale: 0u8 },
+        avg_px: Decimal { mantissa: 0i64, scale: 0u8 }, last_qty: .None, last_px: .None,
+    }
+    assert (try encode_execution_report(er_neg_cum)) == .Err(Error.InvalidField)
+    let er_neg_avg: ExecutionReport = ExecutionReport {
+        header: sample_header(FixVersion.Fix44, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
+        exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 }, cum_qty: Decimal { mantissa: 0i64, scale: 0u8 },
+        avg_px: Decimal { mantissa: -1i64, scale: 0u8 }, last_qty: .None, last_px: .None,
+    }
+    assert (try encode_execution_report(er_neg_avg)) == .Err(Error.InvalidField)
+    let er_neg_last: ExecutionReport = ExecutionReport {
+        header: sample_header(FixVersion.Fix44, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
+        exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 }, cum_qty: Decimal { mantissa: 0i64, scale: 0u8 },
+        avg_px: Decimal { mantissa: 0i64, scale: 0u8 }, last_qty: .Some(Decimal { mantissa: -1i64, scale: 0u8 }), last_px: .None,
+    }
+    assert (try encode_execution_report(er_neg_last)) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=0\x0149=A\x0156=B\x0134=1\x0152=T\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=Z\x0139=0\x0155=X\x0154=1\x01151=0\x0114=0\x016=0\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=Z\x0155=X\x0154=1\x01151=0\x0114=0\x016=0\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x01151=-1\x0114=0\x016=0\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x01151=0\x0114=-1\x016=0\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x01151=0\x0114=0\x016=-1\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x01151=0\x0114=0\x016=0\x0132=-1\x01"))) == .Err(Error.InvalidField)
+
+    // 2. OrderCancelRequest (35=F)
+    let cxl1: OrderCancelRequest = OrderCancelRequest {
+        header: sample_header(FixVersion.Fix44, 15, false),
+        orig_cl_ord_id: "ORD-1",
+        cl_ord_id: "CXL-1",
+        symbol: "AAPL",
+        side: Side.Buy,
+        transact_time: "20261229-20:46:00.000",
+        order_qty: .Some(Decimal { mantissa: 100i64, scale: 0u8 }),
+    }
+    assert decode_order_cancel_request(encode_order_cancel_request(cxl1)?)? == cxl1
+
+    let cxl2: OrderCancelRequest = OrderCancelRequest {
+        header: sample_header(FixVersion.Fix44, 16, false),
+        orig_cl_ord_id: "ORD-2",
+        cl_ord_id: "CXL-2",
+        symbol: "MSFT",
+        side: Side.Sell,
+        transact_time: "20261229-20:46:01.000",
+        order_qty: .None,
+    }
+    assert decode_order_cancel_request(encode_order_cancel_request(cxl2)?)? == cxl2
+    let cxl_zero_qty: OrderCancelRequest = OrderCancelRequest {
+        header: sample_header(FixVersion.Fix44, 17, false),
+        orig_cl_ord_id: "ORD-2",
+        cl_ord_id: "CXL-3",
+        symbol: "MSFT",
+        side: Side.Sell,
+        transact_time: "20261229-20:46:01.000",
+        order_qty: .Some(Decimal { mantissa: 0i64, scale: 0u8 }),
+    }
+    assert (try encode_order_cancel_request(cxl_zero_qty)) == .Err(Error.InvalidField)
+    assert (try decode_order_cancel_request(raw_frame("FIX.4.4", "35=0\x0149=A\x0156=B\x0134=1\x0152=T\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_order_cancel_request(raw_frame("FIX.4.4", "35=F\x0149=A\x0156=B\x0134=1\x0152=T\x0141=O\x0111=C\x0155=X\x0154=1\x0160=T\x0138=0\x01"))) == .Err(Error.InvalidField)
+
+    // 3. Heartbeat (35=0)
+    let hb1: Heartbeat = Heartbeat {
+        header: sample_header(FixVersion.Fix44, 20, false),
+        test_req_id: .Some("TEST-42"),
+    }
+    assert decode_heartbeat(encode_heartbeat(hb1)?)? == hb1
+    let hb2: Heartbeat = Heartbeat {
+        header: sample_header(FixVersion.Fix42, 21, false),
+        test_req_id: .None,
+    }
+    assert decode_heartbeat(encode_heartbeat(hb2)?)? == hb2
+    assert (try decode_heartbeat(raw_frame("FIX.4.4", "35=A\x0149=A\x0156=B\x0134=1\x0152=T\x01"))) == .Err(Error.InvalidField)
+
+    // 4. Logon (35=A) across FIX 4.4 and FIXT.1.1 (DefaultApplVerID required for FIXT.1.1)
+    let logon44: Logon = Logon {
+        header: sample_header(FixVersion.Fix44, 1, false),
+        encrypt_method: 0u32,
+        heart_bt_int: 30u32,
+        reset_seq_num_flag: true,
+        default_appl_ver_id: .None,
+    }
+    assert decode_logon(encode_logon(logon44)?)? == logon44
+
+    let logon50: Logon = Logon {
+        header: sample_header(FixVersion.FixT11, 1, false),
+        encrypt_method: 0u32,
+        heart_bt_int: 30u32,
+        reset_seq_num_flag: false,
+        default_appl_ver_id: .Some("9"),
+    }
+    assert decode_logon(encode_logon(logon50)?)? == logon50
+
+    // Logon negative cases: heart_bt_int == 0, FIXT.1.1 missing tag 1137, wrong MsgType, bad 141
+    let bad_hb: Logon = Logon {
+        header: sample_header(FixVersion.Fix44, 1, false),
+        encrypt_method: 0u32,
+        heart_bt_int: 0u32,
+        reset_seq_num_flag: false,
+        default_appl_ver_id: .None,
+    }
+    assert (try encode_logon(bad_hb)) == .Err(Error.InvalidField)
+
+    let bad_fixt: Logon = Logon {
+        header: sample_header(FixVersion.FixT11, 1, false),
+        encrypt_method: 0u32,
+        heart_bt_int: 30u32,
+        reset_seq_num_flag: false,
+        default_appl_ver_id: .None,
+    }
+    assert (try encode_logon(bad_fixt)) == .Err(Error.MissingRequiredTag)
+    assert (try decode_logon(raw_frame("FIXT.1.1", "35=A\x0149=A\x0156=B\x0134=1\x0152=T\x0198=0\x01108=30\x01"))) == .Err(Error.MissingRequiredTag)
+    assert (try decode_logon(raw_frame("FIX.4.4", "35=A\x0149=A\x0156=B\x0134=1\x0152=T\x0198=0\x01108=0\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_logon(raw_frame("FIX.4.4", "35=A\x0149=A\x0156=B\x0134=1\x0152=T\x0198=4294967296\x01108=30\x01"))) == .Err(Error.InvalidField)
+    let logon_u32_max: Logon = decode_logon(raw_frame("FIX.4.4", "35=A\x0149=A\x0156=B\x0134=1\x0152=T\x0198=4294967295\x01108=30\x01"))?
+    assert logon_u32_max.encrypt_method == 4_294_967_295u32
+    assert (try decode_logon(raw_frame("FIX.4.4", "35=A\x0149=A\x0156=B\x0134=1\x0152=T\x0198=0\x01108=30\x01141=Z\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_logon(raw_frame("FIX.4.4", "35=0\x0149=A\x0156=B\x0134=1\x0152=T\x01"))) == .Err(Error.InvalidField)
+}
+
+// =============================================================================
+// 5. Session Sequence State Machine Tests
+// =============================================================================
+
+test "SessionState inbound/outbound sequences, gaps, PossDup, SequenceReset, and fatal low seq" {
+    let sess: SessionState = SessionState.new()
+    assert sess.next_in_seq() == 1 && sess.next_out_seq() == 1
+
+    // Outbound sequence allocation
+    assert sess.next_outbound_seq() == 1
+    assert sess.next_outbound_seq() == 2
+    assert sess.next_out_seq() == 3
+
+    // with_seqs validation
+    assert (try SessionState.with_seqs(0, 1)) == .Err(Error.InvalidField)
+    assert (try SessionState.with_seqs(1, 0)) == .Err(Error.InvalidField)
+    let restored: SessionState = SessionState.with_seqs(10, 20)?
+    assert restored.next_in_seq() == 10 && restored.next_out_seq() == 20
+
+    // Inbound sequence == 0 is always fatal (even with poss_dup=true)
+    assert sess.on_inbound_seq(0, false) == InSeqAction.FatalSequenceTooLow
+    assert sess.on_inbound_seq(0, true) == InSeqAction.FatalSequenceTooLow
+    assert sess.next_in_seq() == 1
+
+    // Normal in-order inbound messages 1, 2
+    assert sess.on_inbound_seq(1, false) == InSeqAction.Accept
+    assert sess.next_in_seq() == 2
+    assert sess.on_inbound_seq(2, false) == InSeqAction.Accept
+    assert sess.next_in_seq() == 3
+
+    // Lower sequence with PossDupFlag=Y -> IgnorePossDup (does NOT move next_in_seq)
+    assert sess.on_inbound_seq(1, true) == InSeqAction.IgnorePossDup
+    assert sess.on_inbound_seq(2, true) == InSeqAction.IgnorePossDup
+    assert sess.next_in_seq() == 3
+
+    // Lower sequence WITHOUT PossDupFlag -> FatalSequenceTooLow
+    assert sess.on_inbound_seq(2, false) == InSeqAction.FatalSequenceTooLow
+    assert sess.next_in_seq() == 3
+
+    // Sequence gap: expected 3, received 6 -> RequestResend { begin_seq: 3, end_seq: 5 }
+    assert sess.on_inbound_seq(6, false) == InSeqAction.RequestResend { begin_seq: 3, end_seq: 5 }
+    assert sess.next_in_seq() == 3
+    // Single-message gap: expected 3, received 4 -> RequestResend { begin_seq: 3, end_seq: 3 }
+    assert sess.on_inbound_seq(4, false) == InSeqAction.RequestResend { begin_seq: 3, end_seq: 3 }
+    assert sess.next_in_seq() == 3
+
+    // Resent message arriving WITH PossDupFlag=Y at expected seq 3 MUST be accepted!
+    assert sess.on_inbound_seq(3, true) == InSeqAction.Accept
+    assert sess.next_in_seq() == 4
+
+    // Fallible check_inbound_seq wrapper mapping
+    assert sess.check_inbound_seq(4, false)? == true
+    assert sess.next_in_seq() == 5
+    assert sess.check_inbound_seq(4, true)? == false
+    assert (try sess.check_inbound_seq(4, false)) == .Err(Error.SequenceTooLow)
+    assert (try sess.check_inbound_seq(9, false)) == .Err(Error.SequenceGap)
+    assert sess.next_in_seq() == 5
+
+    // SequenceReset (GapFill vs Reset)
+    assert (try sess.on_sequence_reset(4, false)) == .Err(Error.SequenceTooLow)
+    assert (try sess.on_sequence_reset(5, true)) == .Err(Error.SequenceTooLow)
+    sess.on_sequence_reset(5, false)?
+    assert sess.next_in_seq() == 5
+    sess.on_sequence_reset(12, true)?
+    assert sess.next_in_seq() == 12
+
+    // Full session reset
+    sess.reset()
+    assert sess.next_in_seq() == 1 && sess.next_out_seq() == 1
+
+    // u64::MAX saturation safety (no overflow trap)
+    let max_s: SessionState = SessionState.with_seqs(std.u64.MAX, std.u64.MAX)?
+    assert max_s.next_outbound_seq() == std.u64.MAX
+    assert max_s.next_out_seq() == std.u64.MAX
+    assert max_s.on_inbound_seq(std.u64.MAX, false) == InSeqAction.Accept
+    assert max_s.next_in_seq() == std.u64.MAX
+}
+
+// =============================================================================
+// 6. Seeded Structure-Aware & Random Fuzz Test
+// =============================================================================
+
+test "seeded fuzz: wire mutations, truncations, and arbitrary byte streams never trap" (seed: u64, mut t: std.Tape) {
+    for _ in 0..20 {
+        let ver: FixVersion = match t.pick(3) {
+            0 => FixVersion.Fix42
+            1 => FixVersion.Fix44
+            _ => FixVersion.FixT11
+        }
+        let seq: u64 = t.pick(10_000) + 1
+        let pd: bool = t.pick(2) == 1
+        let h: FixHeader = sample_header(ver, seq, pd)
+
+        let wire: Vec<u8> = match t.pick(5) {
+            0 => {
+                let is_lim: bool = t.pick(2) == 1
+                let nos: NewOrderSingle = NewOrderSingle {
+                    header: h,
+                    cl_ord_id: "F-ORD",
+                    symbol: "AAPL",
+                    side: if t.pick(2) == 0 { Side.Buy } else { Side.Sell },
+                    transact_time: "20261229-20:45:00.000",
+                    order_qty: Decimal { mantissa: (t.pick(5000) + 1).to_i64(), scale: 2u8 },
+                    ord_type: if is_lim { OrdType.Limit } else { OrdType.Market },
+                    price: if is_lim { .Some(Decimal { mantissa: (t.pick(500_000) + 1).to_i64(), scale: 4u8 }) } else { .None },
+                    time_in_force: .Some(TimeInForce.Day),
+                }
+                let w: Vec<u8> = encode_new_order_single(nos)?
+                assert decode_new_order_single(w)? == nos
+                w
+            }
+            1 => {
+                let er: ExecutionReport = ExecutionReport {
+                    header: h,
+                    order_id: "EX-1",
+                    exec_id: "E-1",
+                    cl_ord_id: .Some("F-ORD"),
+                    exec_type: ExecType.Trade,
+                    ord_status: OrdStatus.Filled,
+                    symbol: "AAPL",
+                    side: Side.Buy,
+                    leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 },
+                    cum_qty: Decimal { mantissa: (t.pick(1000)).to_i64(), scale: 2u8 },
+                    avg_px: Decimal { mantissa: (t.pick(100_000)).to_i64(), scale: 4u8 },
+                    last_qty: .None,
+                    last_px: .None,
+                }
+                let w: Vec<u8> = encode_execution_report(er)?
+                assert decode_execution_report(w)? == er
+                w
+            }
+            2 => {
+                let cxl: OrderCancelRequest = OrderCancelRequest {
+                    header: h,
+                    orig_cl_ord_id: "O-1",
+                    cl_ord_id: "C-1",
+                    symbol: "MSFT",
+                    side: Side.Sell,
+                    transact_time: "20261229-20:45:00",
+                    order_qty: .None,
+                }
+                let w: Vec<u8> = encode_order_cancel_request(cxl)?
+                assert decode_order_cancel_request(w)? == cxl
+                w
+            }
+            3 => {
+                let hb: Heartbeat = Heartbeat {
+                    header: h,
+                    test_req_id: if t.pick(2) == 1 { .Some("T1") } else { .None },
+                }
+                let w: Vec<u8> = encode_heartbeat(hb)?
+                assert decode_heartbeat(w)? == hb
+                w
+            }
+            _ => {
+                let lg: Logon = Logon {
+                    header: h,
+                    encrypt_method: 0u32,
+                    heart_bt_int: 30u32,
+                    reset_seq_num_flag: t.pick(2) == 1,
+                    default_appl_ver_id: match ver {
+                        .FixT11 => .Some("9")
+                        .Fix42 | .Fix44 => .None
+                    },
+                }
+                let w: Vec<u8> = encode_logon(lg)?
+                assert decode_logon(w)? == lg
+                w
+            }
+        }
+
+        // Prefix truncation must always fail cleanly.
+        let cut: u64 = t.pick(wire.len())
+        assert (try decode(wire[0..cut])).is_err()
+
+        // Single-byte mutation must never trap (and must fail checksum or framing).
+        let mut_wire: Vec<u8> = wire.clone()
+        let flip_idx: u64 = t.pick(mut_wire.len())
+        mut_wire[flip_idx] = mut_wire[flip_idx] ^ (t.pick(255) + 1).to_u8()
+        assert (try decode(mut_wire)).is_err()
+
+        // Arbitrary random byte buffer must never trap.
+        let rlen: u64 = t.pick(96)
+        let rbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rlen)
+        for _ in 0..rlen {
+            rbuf.push_byte(t.pick(256).to_u8())
+        }
+        let _ = try decode(rbuf)
+        let _ = try decode_new_order_single(rbuf)
+        let _ = try parse_decimal_bytes(rbuf)
+    }
+    assert seed < std.u64.MAX
+}
