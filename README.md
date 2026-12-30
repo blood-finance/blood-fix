@@ -1,8 +1,31 @@
-# `blood-fix`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="blood-fix — FIX 4.2 / 4.4 / FIXT.1.1 SOH parser, order codecs & session state machine" width="100%" />
+  </picture>
+</div>
 
-**A zero-capability (`caps: []`), zero-float FIX 4.2 / 4.4 / FIXT.1.1 wire codec and deterministic session sequence state machine written in [Blood](https://github.com/anomalyco/blood).**
+<p align="center">
+  <strong>FIX 4.2 / 4.4 / FIXT.1.1 SOH parser, order codecs &amp; session state machine.</strong>
+</p>
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited for production trading or order-routing systems; repeating groups and raw binary `Length`/`Data` fields are intentionally out of scope in `v0.1.0`.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-none%20%5B%5D-dc2626?style=flat-square" alt="caps: []" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-98.68%25-238636?style=flat-square" alt="Mutation kill rate 98.68%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
+
+<p align="center">
+  <a href="#worked-demo-strict-fix-44-newordersingle-roundtrip--sequence-gap-detection">Demo</a> ·
+  <a href="#install">Quickstart</a> ·
+  <a href="#verification--performance-scorecard">Scorecard</a> ·
+  <a href="https://github.com/blood-finance">Blood Finance Org</a>
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Worked Demo: Strict FIX 4.4 `NewOrderSingle` Roundtrip + Sequence Gap Detection
 
