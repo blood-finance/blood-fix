@@ -2,7 +2,7 @@
 
 **A zero-capability (`caps: []`), zero-float FIX 4.2 / 4.4 / FIXT.1.1 wire codec and deterministic session sequence state machine written in [Blood](https://github.com/anomalyco/blood).**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited for production trading or order-routing systems; repeating groups and raw binary `Length`/`Data` fields are intentionally out of scope in `v0.1.0`.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited for production trading or order-routing systems; repeating groups and raw binary `Length`/`Data` fields are intentionally out of scope in `v0.1.0`.
 
 ## Worked Demo: Strict FIX 4.4 `NewOrderSingle` Roundtrip + Sequence Gap Detection
 
@@ -52,7 +52,7 @@ blood pkg add github:blood-finance/blood-fix@v0.1.0 --name blood_fix
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floating-point arithmetic |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint findings (`{"lexicon": true}`) · **7/7** VM & `-O3` native · `--guard=underflow` · `--asan` |
