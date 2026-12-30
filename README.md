@@ -1,8 +1,54 @@
 # `blood-fix`
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Implements a strict **FIX 4.2 / 4.4 / FIXT.1.1** `SOH`-delimited wire codec, exact integer fixed-point `Decimal`, typed core trading/session messages, and a deterministic session sequence state machine. Not audited for production trading or order-routing systems; repeating groups and raw binary `Length`/`Data` fields are intentionally out of scope in `v0.1.0`.
+**A zero-capability (`caps: []`), zero-float FIX 4.2 / 4.4 / FIXT.1.1 wire codec and deterministic session sequence state machine written in [Blood](https://github.com/anomalyco/blood).**
 
-**`blood-fix`** is a zero-capability (`caps: []`), zero-float FIX protocol wire codec and deterministic session sequence state machine written in [Blood](https://github.com/anomalyco/blood).
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited for production trading or order-routing systems; repeating groups and raw binary `Length`/`Data` fields are intentionally out of scope in `v0.1.0`.
+
+## Worked Demo: Strict FIX 4.4 `NewOrderSingle` Roundtrip + Sequence Gap Detection
+
+Encode and decode a typed FIX 4.4 limit order (`35=D`) with exact integer fixed-point `Decimal` price (`185.4250`) and quantity (`100.00`), rejecting bad `9=BodyLength`, `10=CheckSum`, or duplicate tags fail-closed, and classify inbound session sequences deterministically:
+
+```blood
+namespace demo
+
+pub fn roundtrip_and_check_seq() -> blood_fix.InSeqAction fails { blood_fix.Error } {
+    let order: blood_fix.NewOrderSingle = blood_fix.NewOrderSingle {
+        header: blood_fix.FixHeader {
+            version: blood_fix.FixVersion.Fix44,
+            sender_comp_id: "CLIENT1",
+            target_comp_id: "BROKER1",
+            msg_seq_num: 42,
+            sending_time: "20261229-20:45:00.123",
+            poss_dup: false,
+        },
+        cl_ord_id: "ORD-20261229-0001",
+        handl_inst: .None,
+        symbol: "AAPL",
+        side: blood_fix.Side.Buy,
+        transact_time: "20261229-20:45:00.123",
+        order_qty: blood_fix.Decimal { mantissa: 10000i64, scale: 2u8 },       // 100.00
+        ord_type: blood_fix.OrdType.Limit,
+        price: .Some(blood_fix.Decimal { mantissa: 1854250i64, scale: 4u8 }),  // 185.4250
+        time_in_force: .Some(blood_fix.TimeInForce.Day),
+    }
+
+    let wire: Vec<u8> = blood_fix.encode_new_order_single(order)?
+    let decoded: blood_fix.NewOrderSingle = blood_fix.decode_new_order_single(wire)?
+    assert decoded == order
+
+    // Pure session engine expects seq 40, receives seq 42 -> requests resend [40..41]
+    let sess: blood_fix.SessionState = blood_fix.SessionState.with_seqs(40, 1)?
+    sess.on_inbound_seq(decoded.header.msg_seq_num, decoded.header.poss_dup)
+}
+```
+
+## Install
+
+```sh
+blood pkg add github:blood-finance/blood-fix@v0.1.0 --name blood_fix
+```
+
+> Star `blood-fix` to keep a fail-closed FIX 4.2/4.4/FIXT.1.1 wire codec and deterministic sequence engine handy.
 
 ## Verification & Performance Scorecard
 
@@ -23,12 +69,6 @@
   - Rejects duplicate tags (O(1) stack `[u64; 16]` bitset for tags `< 1024` + fallback scan for custom tags `>= 1024`), tag `0` / leading-zero / non-digit tags, empty values, control bytes (`< 0x20`, `0x7F`), non-ASCII bytes (`>= 0x80`), prefix truncations, and trailing garbage.
 - **Typed domain messages:** Strict version-aware encoders and decoders for `NewOrderSingle` (`35=D`, enforcing `21=HandlInst` on FIX 4.2), `ExecutionReport` (`35=8`, enforcing `20=ExecTransType` and `150=1`/`2` on FIX 4.2 vs. `150=F` and `38=OrderQty` on FIX 4.4), `OrderCancelRequest` (`35=F`, enforcing `38=OrderQty` on FIX 4.2), `Heartbeat` (`35=0`), and `Logon` (`35=A`, enforcing `1137=DefaultApplVerID` under `FIXT.1.1`).
 - **Deterministic session state machine (`session.blood`):** Pure `SessionState` tracking `next_in_seq` and `next_out_seq`, classifying inbound sequences into `InSeqAction` (`Accept`, `IgnorePossDup`, `RequestResend { begin_seq, end_seq }`, `FatalSequenceTooLow`), plus `SequenceReset` (`GapFill`/reset) handling and saturating `next_outbound_seq()`.
-
-## Install
-
-```sh
-blood pkg add github:blood-finance/blood-fix@v0.1.0 --name blood_fix
-```
 
 ## Verification & Benchmarks
 
@@ -51,7 +91,7 @@ blood bench --samples 10 --min-ms 150
 | `blood_fix.bench_decode_new_order_single` | **272.1 ns/iter** | 1.7 MiB | Full 172B FIX 4.4 `NewOrderSingle` (`35=D`) wire decode (~3.68M msgs/sec) |
 | `blood_fix.bench_roundtrip_new_order_single` | **412.6 ns/iter** | 1.7 MiB | Full FIX 4.4 `NewOrderSingle` encode + decode roundtrip (~2.42M roundtrips/sec) |
 
-See [bench/compare/README.md](bench/compare/README.md) for the reproducible Rust `-O3` and Python stdlib comparison harness and fairness caveats.
+See [bench/compare/README.md](bench/compare/README.md) for the reproducible Rust `-O3` (owned `String` fields vs. zero-copy `&[u8]` caveat) and Python stdlib comparison harness.
 
 ## Contributing & Security
 
