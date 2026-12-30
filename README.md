@@ -10,9 +10,9 @@
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floating-point arithmetic |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint findings (`{"lexicon": true}`) · **7/7** VM & `-O3` native · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**447** cases, **16** corpus, **1,209** edges) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **98.58%** (**278/282** killed, **0 unviable**, **0 timeouts**) |
-| **Native `-O3` Speed** | `decode_new_order_single`: **271.4 ns** (vs. Rust `-O3` owned `String` 336.2 ns — **1.24x faster**, Python 11,346.6 ns — **41.8x faster than Python**) — see [bench/compare](bench/compare/README.md) |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**428** cases, **24** corpus, **1,476** edges) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **98.68%** (**300/304** killed, **0 unviable**, **0 timeouts**) |
+| **Native `-O3` Speed** | `decode_new_order_single`: **271.6 ns** (vs. Rust `-O3` owned `String` 319.2 ns — **1.18x faster**, Python 11,120.4 ns — **40.9x faster than Python**) — see [bench/compare](bench/compare/README.md) |
 
 ## Features (`v0.1.0`)
 
@@ -21,7 +21,7 @@
   - Enforces exact envelope ordering: `8=BeginString` (`FIX.4.2`, `FIX.4.4`, `FIXT.1.1`) first, `9=BodyLength` second, `35=MsgType` third, and `10=CheckSum` (3-digit zero-padded mod-256 sum of all preceding bytes) last.
   - Enforces `MAX_FIX_BYTES = 65_536` and `MAX_FIX_FIELDS = 256` on both decode and encode.
   - Rejects duplicate tags (O(1) stack `[u64; 16]` bitset for tags `< 1024` + fallback scan for custom tags `>= 1024`), tag `0` / leading-zero / non-digit tags, empty values, control bytes (`< 0x20`, `0x7F`), non-ASCII bytes (`>= 0x80`), prefix truncations, and trailing garbage.
-- **Typed domain messages:** Strict encoders and decoders for `NewOrderSingle` (`35=D`), `ExecutionReport` (`35=8`), `OrderCancelRequest` (`35=F`), `Heartbeat` (`35=0`), and `Logon` (`35=A`, enforcing `1137=DefaultApplVerID` under `FIXT.1.1`).
+- **Typed domain messages:** Strict version-aware encoders and decoders for `NewOrderSingle` (`35=D`, enforcing `21=HandlInst` on FIX 4.2), `ExecutionReport` (`35=8`, enforcing `20=ExecTransType` and `150=1`/`2` on FIX 4.2 vs. `150=F` and `38=OrderQty` on FIX 4.4), `OrderCancelRequest` (`35=F`, enforcing `38=OrderQty` on FIX 4.2), `Heartbeat` (`35=0`), and `Logon` (`35=A`, enforcing `1137=DefaultApplVerID` under `FIXT.1.1`).
 - **Deterministic session state machine (`session.blood`):** Pure `SessionState` tracking `next_in_seq` and `next_out_seq`, classifying inbound sequences into `InSeqAction` (`Accept`, `IgnorePossDup`, `RequestResend { begin_seq, end_seq }`, `FatalSequenceTooLow`), plus `SequenceReset` (`GapFill`/reset) handling and saturating `next_outbound_seq()`.
 
 ## Install
@@ -48,8 +48,8 @@ blood bench --samples 10 --min-ms 150
 
 | Benchmark | Sampled Median (`-O3`, `--samples 10 --min-ms 150`) | Peak RSS | Notes |
 | :--- | ---: | ---: | :--- |
-| `blood_fix.bench_decode_new_order_single` | **260.8 ns/iter** | 1.7 MiB | Full 172B FIX 4.4 `NewOrderSingle` (`35=D`) wire decode (~3.83M msgs/sec) |
-| `blood_fix.bench_roundtrip_new_order_single` | **409.7 ns/iter** | 1.7 MiB | Full FIX 4.4 `NewOrderSingle` encode + decode roundtrip (~2.44M roundtrips/sec) |
+| `blood_fix.bench_decode_new_order_single` | **272.1 ns/iter** | 1.7 MiB | Full 172B FIX 4.4 `NewOrderSingle` (`35=D`) wire decode (~3.68M msgs/sec) |
+| `blood_fix.bench_roundtrip_new_order_single` | **412.6 ns/iter** | 1.7 MiB | Full FIX 4.4 `NewOrderSingle` encode + decode roundtrip (~2.42M roundtrips/sec) |
 
 See [bench/compare/README.md](bench/compare/README.md) for the reproducible Rust `-O3` and Python stdlib comparison harness and fairness caveats.
 

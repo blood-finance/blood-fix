@@ -11,6 +11,7 @@ priv fn bench_sample_new_order_single() -> NewOrderSingle {
             poss_dup: false,
         },
         cl_ord_id: "ORD-20261229-0001",
+        handl_inst: .None,
         symbol: "AAPL",
         side: Side.Buy,
         transact_time: "20261229-20:45:00.123",

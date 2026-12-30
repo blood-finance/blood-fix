@@ -383,6 +383,14 @@ pub fn encode_new_order_single(order: NewOrderSingle) -> Vec<u8> fails { Error }
     if !order.order_qty.is_positive() {
         fail Error.InvalidField
     }
+    match order.header.version {
+        .Fix42 => {
+            if order.handl_inst is .None {
+                fail Error.MissingRequiredTag
+            }
+        }
+        .Fix44 | .FixT11 => {}
+    }
     match order.ord_type {
         .Limit => {
             if order.price is .None {
@@ -394,6 +402,9 @@ pub fn encode_new_order_single(order: NewOrderSingle) -> Vec<u8> fails { Error }
     let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192)
     write_header(mut body, "D", order.header)?
     push_tag_str(mut body, 11u32, order.cl_ord_id)?
+    if order.handl_inst is .Some(hi) {
+        push_tag_str(mut body, 21u32, hi.wire_code())?
+    }
     push_tag_str(mut body, 55u32, order.symbol)?
     push_tag_str(mut body, 54u32, order.side.wire_code())?
     push_tag_str(mut body, 60u32, order.transact_time)?
@@ -415,6 +426,7 @@ pub fn NewOrderSingle.from_fix_message(msg: FixMessage) -> NewOrderSingle fails 
     }
     let header: FixHeader = extract_header(msg)?
     let cl_ord_id: Option<str> = .None
+    let handl_inst: Option<HandlInst> = .None
     let symbol: Option<str> = .None
     let side: Option<Side> = .None
     let transact_time: Option<str> = .None
@@ -427,6 +439,8 @@ pub fn NewOrderSingle.from_fix_message(msg: FixMessage) -> NewOrderSingle fails 
         let tag: u32 = msg.fields[i].tag
         if tag == 11u32 {
             cl_ord_id = .Some(msg.fields[i].value.clone())
+        } else if tag == 21u32 {
+            handl_inst = .Some(HandlInst.parse(msg.fields[i].value)?)
         } else if tag == 55u32 {
             symbol = .Some(msg.fields[i].value.clone())
         } else if tag == 54u32 {
@@ -448,6 +462,15 @@ pub fn NewOrderSingle.from_fix_message(msg: FixMessage) -> NewOrderSingle fails 
         }
     }
 
+    match header.version {
+        .Fix42 => {
+            if handl_inst is .None {
+                fail Error.MissingRequiredTag
+            }
+        }
+        .Fix44 | .FixT11 => {}
+    }
+
     let resolved_ord_type: OrdType = ord_type ?? fail Error.MissingRequiredTag
     match resolved_ord_type {
         .Limit => {
@@ -461,6 +484,7 @@ pub fn NewOrderSingle.from_fix_message(msg: FixMessage) -> NewOrderSingle fails 
     NewOrderSingle {
         header,
         cl_ord_id: cl_ord_id ?? fail Error.MissingRequiredTag,
+        handl_inst,
         symbol: symbol ?? fail Error.MissingRequiredTag,
         side: side ?? fail Error.MissingRequiredTag,
         transact_time: transact_time ?? fail Error.MissingRequiredTag,
@@ -485,6 +509,27 @@ pub fn encode_execution_report(report: ExecutionReport) -> Vec<u8> fails { Error
     {
         fail Error.InvalidField
     }
+    report.exec_type.validate_for_version(report.header.version)?
+    match report.header.version {
+        .Fix42 => {
+            if report.exec_trans_type is .None {
+                fail Error.MissingRequiredTag
+            }
+        }
+        .Fix44 => {
+            if report.exec_trans_type is .Some(_) {
+                fail Error.InvalidField
+            }
+            if report.order_qty is .None {
+                fail Error.MissingRequiredTag
+            }
+        }
+        .FixT11 => {
+            if report.exec_trans_type is .Some(_) {
+                fail Error.InvalidField
+            }
+        }
+    }
     let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(224)
     write_header(mut body, "8", report.header)?
     push_tag_str(mut body, 37u32, report.order_id)?
@@ -492,10 +537,19 @@ pub fn encode_execution_report(report: ExecutionReport) -> Vec<u8> fails { Error
     if report.cl_ord_id is .Some(cid) {
         push_tag_str(mut body, 11u32, cid)?
     }
+    if report.exec_trans_type is .Some(ett) {
+        push_tag_str(mut body, 20u32, ett.wire_code())?
+    }
     push_tag_str(mut body, 150u32, report.exec_type.wire_code())?
     push_tag_str(mut body, 39u32, report.ord_status.wire_code())?
     push_tag_str(mut body, 55u32, report.symbol)?
     push_tag_str(mut body, 54u32, report.side.wire_code())?
+    if report.order_qty is .Some(oq) {
+        if !oq.is_positive() {
+            fail Error.InvalidField
+        }
+        push_tag_decimal(mut body, 38u32, oq)?
+    }
     push_tag_decimal(mut body, 151u32, report.leaves_qty)?
     push_tag_decimal(mut body, 14u32, report.cum_qty)?
     push_tag_decimal(mut body, 6u32, report.avg_px)?
@@ -520,10 +574,12 @@ pub fn ExecutionReport.from_fix_message(msg: FixMessage) -> ExecutionReport fail
     let order_id: Option<str> = .None
     let exec_id: Option<str> = .None
     let cl_ord_id: Option<str> = .None
+    let exec_trans_type: Option<ExecTransType> = .None
     let exec_type: Option<ExecType> = .None
     let ord_status: Option<OrdStatus> = .None
     let symbol: Option<str> = .None
     let side: Option<Side> = .None
+    let order_qty: Option<Decimal> = .None
     let leaves_qty: Option<Decimal> = .None
     let cum_qty: Option<Decimal> = .None
     let avg_px: Option<Decimal> = .None
@@ -538,14 +594,24 @@ pub fn ExecutionReport.from_fix_message(msg: FixMessage) -> ExecutionReport fail
             exec_id = .Some(msg.fields[i].value.clone())
         } else if tag == 11u32 {
             cl_ord_id = .Some(msg.fields[i].value.clone())
+        } else if tag == 20u32 {
+            exec_trans_type = .Some(ExecTransType.parse(msg.fields[i].value)?)
         } else if tag == 150u32 {
-            exec_type = .Some(ExecType.parse(msg.fields[i].value)?)
+            let et: ExecType = ExecType.parse(msg.fields[i].value)?
+            et.validate_for_version(header.version)?
+            exec_type = .Some(et)
         } else if tag == 39u32 {
             ord_status = .Some(OrdStatus.parse(msg.fields[i].value)?)
         } else if tag == 55u32 {
             symbol = .Some(msg.fields[i].value.clone())
         } else if tag == 54u32 {
             side = .Some(Side.parse(msg.fields[i].value)?)
+        } else if tag == 38u32 {
+            let qty: Decimal = parse_decimal(msg.fields[i].value)?
+            if !qty.is_positive() {
+                fail Error.InvalidField
+            }
+            order_qty = .Some(qty)
         } else if tag == 151u32 {
             let v: Decimal = parse_decimal(msg.fields[i].value)?
             if !v.is_non_negative() {
@@ -575,15 +641,38 @@ pub fn ExecutionReport.from_fix_message(msg: FixMessage) -> ExecutionReport fail
         }
     }
 
+    match header.version {
+        .Fix42 => {
+            if exec_trans_type is .None {
+                fail Error.MissingRequiredTag
+            }
+        }
+        .Fix44 => {
+            if exec_trans_type is .Some(_) {
+                fail Error.InvalidField
+            }
+            if order_qty is .None {
+                fail Error.MissingRequiredTag
+            }
+        }
+        .FixT11 => {
+            if exec_trans_type is .Some(_) {
+                fail Error.InvalidField
+            }
+        }
+    }
+
     ExecutionReport {
         header,
         order_id: order_id ?? fail Error.MissingRequiredTag,
         exec_id: exec_id ?? fail Error.MissingRequiredTag,
         cl_ord_id,
+        exec_trans_type,
         exec_type: exec_type ?? fail Error.MissingRequiredTag,
         ord_status: ord_status ?? fail Error.MissingRequiredTag,
         symbol: symbol ?? fail Error.MissingRequiredTag,
         side: side ?? fail Error.MissingRequiredTag,
+        order_qty,
         leaves_qty: leaves_qty ?? fail Error.MissingRequiredTag,
         cum_qty: cum_qty ?? fail Error.MissingRequiredTag,
         avg_px: avg_px ?? fail Error.MissingRequiredTag,
@@ -600,6 +689,14 @@ pub fn decode_execution_report(wire: [u8]) -> ExecutionReport fails { Error } {
 
 /// Encodes a typed `OrderCancelRequest` (`35=F`) directly into strict FIX wire bytes.
 pub fn encode_order_cancel_request(req: OrderCancelRequest) -> Vec<u8> fails { Error } {
+    match req.header.version {
+        .Fix42 => {
+            if req.order_qty is .None {
+                fail Error.MissingRequiredTag
+            }
+        }
+        .Fix44 | .FixT11 => {}
+    }
     let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160)
     write_header(mut body, "F", req.header)?
     push_tag_str(mut body, 41u32, req.orig_cl_ord_id)?
@@ -648,6 +745,15 @@ pub fn OrderCancelRequest.from_fix_message(msg: FixMessage) -> OrderCancelReques
             }
             order_qty = .Some(qty)
         }
+    }
+
+    match header.version {
+        .Fix42 => {
+            if order_qty is .None {
+                fail Error.MissingRequiredTag
+            }
+        }
+        .Fix44 | .FixT11 => {}
     }
 
     OrderCancelRequest {

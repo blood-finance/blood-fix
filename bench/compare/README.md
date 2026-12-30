@@ -12,7 +12,7 @@ Reproducible apples-to-apples benchmarks comparing pre-alpha **Blood `0.0.26` (`
 
 | Workload | Blood `0.0.26` (`-O3`) | Rust `1.100.1` (`-O3`) | Python `3.9.6` (stdlib) | Honest Takeaway |
 | :--- | ---: | ---: | ---: | :--- |
-| **Decode FIX 4.4 `NewOrderSingle` (`35=D`)** *(172B SOH frame: `8=`/`9=`/`35=`/`10=` envelope + mod-256 checksum + duplicate-tag bitset + printable ASCII checks + fixed-point `Decimal` qty/price + owned struct)* | **271.4 ns** (~3.68M/s) | **336.2 ns** (~2.97M/s) | 11,346.6 ns (~88k/s) | Pre-alpha Blood is **1.24x faster than idiomatic owned-`String` Rust** and **41.8x faster than Python**, driven by Blood's 23-byte inline `str` representation avoiding per-field heap allocations for typical FIX IDs/symbols/timestamps. |
+| **Decode FIX 4.4 `NewOrderSingle` (`35=D`)** *(172B SOH frame: `8=`/`9=`/`35=`/`10=` envelope + mod-256 checksum + duplicate-tag bitset + printable ASCII checks + fixed-point `Decimal` qty/price + owned struct)* | **271.6 ns** (~3.68M/s) | **319.2 ns** (~3.13M/s) | 11,120.4 ns (~90k/s) | Pre-alpha Blood is **1.18x faster than idiomatic owned-`String` Rust** and **40.9x faster than Python**, driven by Blood's 23-byte inline `str` representation avoiding per-field heap allocations for typical FIX IDs/symbols/timestamps. |
 
 ## Fairness & Caveats
 

@@ -405,10 +405,74 @@ pub fn TimeInForce.parse(s: str) -> TimeInForce fails { Error } {
     }
 }
 
+/// Handling instructions for order execution (FIX tag `21=HandlInst`).
+/// Mandatory on FIX 4.2 `NewOrderSingle`; optional on FIX 4.4 and FIXT.1.1.
+@derive(Copy, Eq, Hash, Show)
+pub enum HandlInst {
+    AutomatedPrivate
+    AutomatedPublic
+    Manual
+}
+
+pub fn HandlInst.wire_code(h: HandlInst) -> str {
+    match h {
+        .AutomatedPrivate => "1"
+        .AutomatedPublic => "2"
+        .Manual => "3"
+    }
+}
+
+pub fn HandlInst.parse(s: str) -> HandlInst fails { Error } {
+    if s == "1" {
+        HandlInst.AutomatedPrivate
+    } else if s == "2" {
+        HandlInst.AutomatedPublic
+    } else if s == "3" {
+        HandlInst.Manual
+    } else {
+        fail Error.InvalidField
+    }
+}
+
+/// Execution transaction type (FIX 4.2 tag `20=ExecTransType`; removed in FIX 4.3+).
+@derive(Copy, Eq, Hash, Show)
+pub enum ExecTransType {
+    New
+    Cancel
+    Correct
+    Status
+}
+
+pub fn ExecTransType.wire_code(ett: ExecTransType) -> str {
+    match ett {
+        .New => "0"
+        .Cancel => "1"
+        .Correct => "2"
+        .Status => "3"
+    }
+}
+
+pub fn ExecTransType.parse(s: str) -> ExecTransType fails { Error } {
+    if s == "0" {
+        ExecTransType.New
+    } else if s == "1" {
+        ExecTransType.Cancel
+    } else if s == "2" {
+        ExecTransType.Correct
+    } else if s == "3" {
+        ExecTransType.Status
+    } else {
+        fail Error.InvalidField
+    }
+}
+
 /// Execution report type (FIX tag `150=ExecType`).
+/// FIX 4.2 uses `PartialFill` (`"1"`) and `Fill` (`"2"`); FIX 4.4 and FIXT.1.1 use `Trade` (`"F"`).
 @derive(Copy, Eq, Hash, Show)
 pub enum ExecType {
     New
+    PartialFill
+    Fill
     Canceled
     Rejected
     Trade
@@ -417,6 +481,8 @@ pub enum ExecType {
 pub fn ExecType.wire_code(et: ExecType) -> str {
     match et {
         .New => "0"
+        .PartialFill => "1"
+        .Fill => "2"
         .Canceled => "4"
         .Rejected => "8"
         .Trade => "F"
@@ -426,6 +492,10 @@ pub fn ExecType.wire_code(et: ExecType) -> str {
 pub fn ExecType.parse(s: str) -> ExecType fails { Error } {
     if s == "0" {
         ExecType.New
+    } else if s == "1" {
+        ExecType.PartialFill
+    } else if s == "2" {
+        ExecType.Fill
     } else if s == "4" {
         ExecType.Canceled
     } else if s == "8" {
@@ -434,6 +504,20 @@ pub fn ExecType.parse(s: str) -> ExecType fails { Error } {
         ExecType.Trade
     } else {
         fail Error.InvalidField
+    }
+}
+
+/// Validates that `et` is legal for the given FIX protocol version.
+pub fn ExecType.validate_for_version(et: ExecType, version: FixVersion) fails { Error } {
+    match version {
+        .Fix42 => match et {
+            .Trade => fail Error.InvalidField
+            .New | .PartialFill | .Fill | .Canceled | .Rejected => {}
+        }
+        .Fix44 | .FixT11 => match et {
+            .PartialFill | .Fill => fail Error.InvalidField
+            .New | .Canceled | .Rejected | .Trade => {}
+        }
     }
 }
 
@@ -489,6 +573,7 @@ pub struct FixHeader {
 pub struct NewOrderSingle {
     pub header: FixHeader
     pub cl_ord_id: str
+    pub handl_inst: Option<HandlInst>
     pub symbol: str
     pub side: Side
     pub transact_time: str
@@ -505,10 +590,12 @@ pub struct ExecutionReport {
     pub order_id: str
     pub exec_id: str
     pub cl_ord_id: Option<str>
+    pub exec_trans_type: Option<ExecTransType>
     pub exec_type: ExecType
     pub ord_status: OrdStatus
     pub symbol: str
     pub side: Side
+    pub order_qty: Option<Decimal>
     pub leaves_qty: Decimal
     pub cum_qty: Decimal
     pub avg_px: Decimal

@@ -37,6 +37,7 @@ priv fn sample_nos() -> NewOrderSingle {
     NewOrderSingle {
         header: sample_header(FixVersion.Fix44, 42, false),
         cl_ord_id: "ORD-20261229-0001",
+        handl_inst: .None,
         symbol: "AAPL",
         side: Side.Buy,
         transact_time: "20261229-20:45:00.123",
@@ -395,11 +396,12 @@ test "typed NewOrderSingle (35=D) roundtrips and negative validations" {
     let wire: Vec<u8> = encode_new_order_single(nos)?
     assert decode_new_order_single(wire)? == nos
 
-    // Market order (no Price), Sell side, all TimeInForce variants, PossDup=true
+    // Market order (no Price), Sell side, all TimeInForce variants, PossDup=true (FIX 4.2 requires HandlInst=21)
     for tif in [TimeInForce.Day, TimeInForce.GoodTillCancel, TimeInForce.ImmediateOrCancel, TimeInForce.FillOrKill] {
         let mkt: NewOrderSingle = NewOrderSingle {
             header: sample_header(FixVersion.Fix42, 7, true),
             cl_ord_id: "MKT-1",
+            handl_inst: .Some(HandlInst.AutomatedPrivate),
             symbol: "MSFT",
             side: Side.Sell,
             transact_time: "20261229-20:45:01.000",
@@ -409,13 +411,78 @@ test "typed NewOrderSingle (35=D) roundtrips and negative validations" {
             time_in_force: .Some(tif),
         }
         let w: Vec<u8> = encode_new_order_single(mkt)?
+        let generic: FixMessage = decode(w)?
+        assert generic.field_value(21u32) == .Some("1")
         assert decode_new_order_single(w)? == mkt
     }
+
+    // All HandlInst variants on FIX 4.2 and optional HandlInst on FIX 4.4 / FIXT.1.1
+    for hi in [HandlInst.AutomatedPrivate, HandlInst.AutomatedPublic, HandlInst.Manual] {
+        let nos42: NewOrderSingle = NewOrderSingle {
+            header: sample_header(FixVersion.Fix42, 8, false),
+            cl_ord_id: "O42",
+            handl_inst: .Some(hi),
+            symbol: "AAPL",
+            side: Side.Buy,
+            transact_time: "20261229-20:45:00",
+            order_qty: Decimal { mantissa: 10i64, scale: 0u8 },
+            ord_type: OrdType.Market,
+            price: .None,
+            time_in_force: .None,
+        }
+        let w42: Vec<u8> = encode_new_order_single(nos42)?
+        assert decode(w42)?.field_value(21u32) == .Some(hi.wire_code())
+        assert decode_new_order_single(w42)? == nos42
+    }
+    let nos44_with_hi: NewOrderSingle = NewOrderSingle {
+        header: sample_header(FixVersion.Fix44, 9, false),
+        cl_ord_id: "O44-HI",
+        handl_inst: .Some(HandlInst.Manual),
+        symbol: "AAPL",
+        side: Side.Buy,
+        transact_time: "20261229-20:45:00",
+        order_qty: Decimal { mantissa: 10i64, scale: 0u8 },
+        ord_type: OrdType.Market,
+        price: .None,
+        time_in_force: .None,
+    }
+    assert decode_new_order_single(encode_new_order_single(nos44_with_hi)?)? == nos44_with_hi
+    let nos_fixt: NewOrderSingle = NewOrderSingle {
+        header: sample_header(FixVersion.FixT11, 9, false),
+        cl_ord_id: "O50",
+        handl_inst: .None,
+        symbol: "AAPL",
+        side: Side.Buy,
+        transact_time: "20261229-20:45:00",
+        order_qty: Decimal { mantissa: 10i64, scale: 0u8 },
+        ord_type: OrdType.Market,
+        price: .None,
+        time_in_force: .None,
+    }
+    assert decode_new_order_single(encode_new_order_single(nos_fixt)?)? == nos_fixt
+
+    // FIX 4.2 NewOrderSingle missing HandlInst(21) rejected on encode & decode; invalid HandlInst rejected
+    let nos42_no_hi: NewOrderSingle = NewOrderSingle {
+        header: sample_header(FixVersion.Fix42, 1, false),
+        cl_ord_id: "O42-MISS",
+        handl_inst: .None,
+        symbol: "AAPL",
+        side: Side.Buy,
+        transact_time: "20261229-20:45:00",
+        order_qty: Decimal { mantissa: 10i64, scale: 0u8 },
+        ord_type: OrdType.Market,
+        price: .None,
+        time_in_force: .None,
+    }
+    assert (try encode_new_order_single(nos42_no_hi)) == .Err(Error.MissingRequiredTag)
+    assert (try decode_new_order_single(raw_frame("FIX.4.2", "35=D\x0149=A\x0156=B\x0134=1\x0152=T\x0111=C\x0155=X\x0154=1\x0160=T\x0138=10\x0140=1\x01"))) == .Err(Error.MissingRequiredTag)
+    assert (try decode_new_order_single(raw_frame("FIX.4.2", "35=D\x0149=A\x0156=B\x0134=1\x0152=T\x0111=C\x0121=9\x0155=X\x0154=1\x0160=T\x0138=10\x0140=1\x01"))) == .Err(Error.InvalidField)
 
     // Negative validations: non-positive qty, Limit missing Price, seq 0, scale 18 vs 19, wrong MsgType, invalid enums
     let max_scale_nos: NewOrderSingle = NewOrderSingle {
         header: sample_header(FixVersion.Fix44, 1, false),
         cl_ord_id: "O1",
+        handl_inst: .None,
         symbol: "AAPL",
         side: Side.Buy,
         transact_time: "20261229-20:45:00",
@@ -428,6 +495,7 @@ test "typed NewOrderSingle (35=D) roundtrips and negative validations" {
     let bad_scale_nos: NewOrderSingle = NewOrderSingle {
         header: sample_header(FixVersion.Fix44, 1, false),
         cl_ord_id: "O1",
+        handl_inst: .None,
         symbol: "AAPL",
         side: Side.Buy,
         transact_time: "20261229-20:45:00",
@@ -441,6 +509,7 @@ test "typed NewOrderSingle (35=D) roundtrips and negative validations" {
     let bad_qty: NewOrderSingle = NewOrderSingle {
         header: sample_header(FixVersion.Fix44, 1, false),
         cl_ord_id: "O1",
+        handl_inst: .None,
         symbol: "AAPL",
         side: Side.Buy,
         transact_time: "20261229-20:45:00",
@@ -454,6 +523,7 @@ test "typed NewOrderSingle (35=D) roundtrips and negative validations" {
     let bad_limit: NewOrderSingle = NewOrderSingle {
         header: sample_header(FixVersion.Fix44, 1, false),
         cl_ord_id: "O1",
+        handl_inst: .None,
         symbol: "AAPL",
         side: Side.Buy,
         transact_time: "20261229-20:45:00",
@@ -467,6 +537,7 @@ test "typed NewOrderSingle (35=D) roundtrips and negative validations" {
     let bad_seq: NewOrderSingle = NewOrderSingle {
         header: sample_header(FixVersion.Fix44, 0, false),
         cl_ord_id: "O1",
+        handl_inst: .None,
         symbol: "AAPL",
         side: Side.Buy,
         transact_time: "20261229-20:45:00",
@@ -494,88 +565,244 @@ test "typed NewOrderSingle (35=D) roundtrips and negative validations" {
 }
 
 test "typed ExecutionReport (35=8), OrderCancelRequest (35=F), Heartbeat (35=0), and Logon (35=A) roundtrips" {
-    // 1. ExecutionReport covering all ExecType & OrdStatus variants
+    // 1. ExecutionReport covering FIX 4.4 (150=F + mandatory 38=OrderQty), FIX 4.2 (20=ExecTransType + 150=1/2), and FIXT.1.1
     let er_full: ExecutionReport = ExecutionReport {
         header: sample_header(FixVersion.Fix44, 10, false),
         order_id: "EX-9001",
         exec_id: "EXEC-1001",
         cl_ord_id: .Some("ORD-20261229-0001"),
+        exec_trans_type: .None,
         exec_type: ExecType.Trade,
         ord_status: OrdStatus.PartiallyFilled,
         symbol: "AAPL",
         side: Side.Buy,
+        order_qty: .Some(Decimal { mantissa: 10000i64, scale: 2u8 }),
         leaves_qty: Decimal { mantissa: 5000i64, scale: 2u8 },
         cum_qty: Decimal { mantissa: 5000i64, scale: 2u8 },
         avg_px: Decimal { mantissa: 1854000i64, scale: 4u8 },
         last_qty: .Some(Decimal { mantissa: 5000i64, scale: 2u8 }),
         last_px: .Some(Decimal { mantissa: 1854000i64, scale: 4u8 }),
     }
-    assert decode_execution_report(encode_execution_report(er_full)?)? == er_full
+    let er_full_wire: Vec<u8> = encode_execution_report(er_full)?
+    let er_full_msg: FixMessage = decode(er_full_wire)?
+    assert er_full_msg.field_value(20u32) == .None
+    assert er_full_msg.field_value(150u32) == .Some("F")
+    assert er_full_msg.field_value(38u32) == .Some("100.00")
+    assert decode_execution_report(er_full_wire)? == er_full
 
-    let pairs: Vec<(ExecType, OrdStatus)> = [
-        (ExecType.New, OrdStatus.New),
-        (ExecType.Canceled, OrdStatus.Canceled),
-        (ExecType.Rejected, OrdStatus.Rejected),
-        (ExecType.Trade, OrdStatus.Filled),
+    // FIX 4.2 ExecutionReport: mandatory ExecTransType(20), fills use 150=1 (PartialFill) / 150=2 (Fill)
+    let pairs42: Vec<(ExecTransType, ExecType, OrdStatus)> = [
+        (ExecTransType.New, ExecType.New, OrdStatus.New),
+        (ExecTransType.Cancel, ExecType.Canceled, OrdStatus.Canceled),
+        (ExecTransType.Correct, ExecType.PartialFill, OrdStatus.PartiallyFilled),
+        (ExecTransType.Status, ExecType.Fill, OrdStatus.Filled),
+        (ExecTransType.New, ExecType.Rejected, OrdStatus.Rejected),
     ]
-    for p in pairs {
-        let (et, os) = p
+    for p in pairs42 {
+        let (ett, et, os) = p
         let er: ExecutionReport = ExecutionReport {
             header: sample_header(FixVersion.Fix42, 11, false),
             order_id: "EX-2",
             exec_id: "EXEC-2",
             cl_ord_id: .None,
+            exec_trans_type: .Some(ett),
             exec_type: et,
             ord_status: os,
             symbol: "BTCUSD",
             side: Side.Sell,
+            order_qty: .None,
             leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 },
             cum_qty: Decimal { mantissa: 10i64, scale: 0u8 },
             avg_px: Decimal { mantissa: 0i64, scale: 0u8 },
             last_qty: .None,
             last_px: .None,
         }
-        assert decode_execution_report(encode_execution_report(er)?)? == er
+        let w42: Vec<u8> = encode_execution_report(er)?
+        let g42: FixMessage = decode(w42)?
+        assert g42.field_value(20u32) == .Some(ett.wire_code())
+        assert g42.field_value(150u32) == .Some(et.wire_code())
+        assert decode_execution_report(w42)? == er
     }
+
+    // FIX 4.4 ExecutionReport covering New/Canceled/Rejected/Trade with required OrderQty(38)
+    let pairs44: Vec<(ExecType, OrdStatus)> = [
+        (ExecType.New, OrdStatus.New),
+        (ExecType.Canceled, OrdStatus.Canceled),
+        (ExecType.Rejected, OrdStatus.Rejected),
+        (ExecType.Trade, OrdStatus.Filled),
+    ]
+    for p in pairs44 {
+        let (et, os) = p
+        let er44: ExecutionReport = ExecutionReport {
+            header: sample_header(FixVersion.Fix44, 12, false),
+            order_id: "EX-44",
+            exec_id: "EXEC-44",
+            cl_ord_id: .None,
+            exec_trans_type: .None,
+            exec_type: et,
+            ord_status: os,
+            symbol: "MSFT",
+            side: Side.Buy,
+            order_qty: .Some(Decimal { mantissa: 10i64, scale: 0u8 }),
+            leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 },
+            cum_qty: Decimal { mantissa: 10i64, scale: 0u8 },
+            avg_px: Decimal { mantissa: 0i64, scale: 0u8 },
+            last_qty: .None,
+            last_px: .None,
+        }
+        assert decode_execution_report(encode_execution_report(er44)?)? == er44
+    }
+
+    // FIXT.1.1 ExecutionReport allows optional OrderQty(38) and uses 150=F (Trade)
+    let er_fixt: ExecutionReport = ExecutionReport {
+        header: sample_header(FixVersion.FixT11, 13, false),
+        order_id: "EX-50",
+        exec_id: "EXEC-50",
+        cl_ord_id: .None,
+        exec_trans_type: .None,
+        exec_type: ExecType.Trade,
+        ord_status: OrdStatus.Filled,
+        symbol: "ETHUSD",
+        side: Side.Sell,
+        order_qty: .None,
+        leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 },
+        cum_qty: Decimal { mantissa: 5i64, scale: 0u8 },
+        avg_px: Decimal { mantissa: 3000i64, scale: 0u8 },
+        last_qty: .None,
+        last_px: .None,
+    }
+    assert decode_execution_report(encode_execution_report(er_fixt)?)? == er_fixt
+
+    // ExecutionReport version-specific conformance rejections (encode & decode)
+    // FIX 4.2 missing ExecTransType(20)
+    let er42_no_ett: ExecutionReport = ExecutionReport {
+        header: sample_header(FixVersion.Fix42, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
+        exec_trans_type: .None, exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        order_qty: .None, leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 }, cum_qty: Decimal { mantissa: 0i64, scale: 0u8 },
+        avg_px: Decimal { mantissa: 0i64, scale: 0u8 }, last_qty: .None, last_px: .None,
+    }
+    assert (try encode_execution_report(er42_no_ett)) == .Err(Error.MissingRequiredTag)
+    assert (try decode_execution_report(raw_frame("FIX.4.2", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x01151=0\x0114=0\x016=0\x01"))) == .Err(Error.MissingRequiredTag)
+    // FIX 4.2 invalid ExecTransType(20)
+    assert (try decode_execution_report(raw_frame("FIX.4.2", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x0120=9\x01150=0\x0139=0\x0155=X\x0154=1\x01151=0\x0114=0\x016=0\x01"))) == .Err(Error.InvalidField)
+    // FIX 4.2 forbids 150=F (Trade)
+    let er42_trade: ExecutionReport = ExecutionReport {
+        header: sample_header(FixVersion.Fix42, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
+        exec_trans_type: .Some(ExecTransType.New), exec_type: ExecType.Trade, ord_status: OrdStatus.Filled, symbol: "X", side: Side.Buy,
+        order_qty: .None, leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 }, cum_qty: Decimal { mantissa: 1i64, scale: 0u8 },
+        avg_px: Decimal { mantissa: 10i64, scale: 0u8 }, last_qty: .None, last_px: .None,
+    }
+    assert (try encode_execution_report(er42_trade)) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.2", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x0120=0\x01150=F\x0139=2\x0155=X\x0154=1\x01151=0\x0114=1\x016=10\x01"))) == .Err(Error.InvalidField)
+    // FIX 4.4 requires OrderQty(38) and forbids 20=ExecTransType and 150=1/2
+    let er44_no_qty: ExecutionReport = ExecutionReport {
+        header: sample_header(FixVersion.Fix44, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
+        exec_trans_type: .None, exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        order_qty: .None, leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 }, cum_qty: Decimal { mantissa: 0i64, scale: 0u8 },
+        avg_px: Decimal { mantissa: 0i64, scale: 0u8 }, last_qty: .None, last_px: .None,
+    }
+    assert (try encode_execution_report(er44_no_qty)) == .Err(Error.MissingRequiredTag)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x01151=0\x0114=0\x016=0\x01"))) == .Err(Error.MissingRequiredTag)
+    let er44_zero_qty: ExecutionReport = ExecutionReport {
+        header: sample_header(FixVersion.Fix44, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
+        exec_trans_type: .None, exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        order_qty: .Some(Decimal { mantissa: 0i64, scale: 0u8 }), leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 }, cum_qty: Decimal { mantissa: 0i64, scale: 0u8 },
+        avg_px: Decimal { mantissa: 0i64, scale: 0u8 }, last_qty: .None, last_px: .None,
+    }
+    assert (try encode_execution_report(er44_zero_qty)) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x0138=0\x01151=0\x0114=0\x016=0\x01"))) == .Err(Error.InvalidField)
+    let er44_has_ett: ExecutionReport = ExecutionReport {
+        header: sample_header(FixVersion.Fix44, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
+        exec_trans_type: .Some(ExecTransType.New), exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        order_qty: .Some(Decimal { mantissa: 10i64, scale: 0u8 }), leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 }, cum_qty: Decimal { mantissa: 0i64, scale: 0u8 },
+        avg_px: Decimal { mantissa: 0i64, scale: 0u8 }, last_qty: .None, last_px: .None,
+    }
+    assert (try encode_execution_report(er44_has_ett)) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x0120=0\x01150=0\x0139=0\x0155=X\x0154=1\x0138=10\x01151=0\x0114=0\x016=0\x01"))) == .Err(Error.InvalidField)
+    let er44_partial: ExecutionReport = ExecutionReport {
+        header: sample_header(FixVersion.Fix44, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
+        exec_trans_type: .None, exec_type: ExecType.PartialFill, ord_status: OrdStatus.PartiallyFilled, symbol: "X", side: Side.Buy,
+        order_qty: .Some(Decimal { mantissa: 10i64, scale: 0u8 }), leaves_qty: Decimal { mantissa: 5i64, scale: 0u8 }, cum_qty: Decimal { mantissa: 5i64, scale: 0u8 },
+        avg_px: Decimal { mantissa: 10i64, scale: 0u8 }, last_qty: .None, last_px: .None,
+    }
+    assert (try encode_execution_report(er44_partial)) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=1\x0139=1\x0155=X\x0154=1\x0138=10\x01151=5\x0114=5\x016=10\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=2\x0139=2\x0155=X\x0154=1\x0138=10\x01151=0\x0114=10\x016=10\x01"))) == .Err(Error.InvalidField)
+    // FIXT.1.1 also forbids 20=ExecTransType and 150=1/2
+    let er50_has_ett: ExecutionReport = ExecutionReport {
+        header: sample_header(FixVersion.FixT11, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
+        exec_trans_type: .Some(ExecTransType.New), exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        order_qty: .None, leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 }, cum_qty: Decimal { mantissa: 0i64, scale: 0u8 },
+        avg_px: Decimal { mantissa: 0i64, scale: 0u8 }, last_qty: .None, last_px: .None,
+    }
+    assert (try encode_execution_report(er50_has_ett)) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIXT.1.1", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x0120=0\x01150=0\x0139=0\x0155=X\x0154=1\x01151=0\x0114=0\x016=0\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIXT.1.1", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=2\x0139=2\x0155=X\x0154=1\x01151=0\x0114=10\x016=10\x01"))) == .Err(Error.InvalidField)
 
     // ExecutionReport negative validations (encode & decode)
     let er_neg_leaves: ExecutionReport = ExecutionReport {
         header: sample_header(FixVersion.Fix44, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
-        exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        exec_trans_type: .None, exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        order_qty: .Some(Decimal { mantissa: 10i64, scale: 0u8 }),
         leaves_qty: Decimal { mantissa: -1i64, scale: 0u8 }, cum_qty: Decimal { mantissa: 0i64, scale: 0u8 },
         avg_px: Decimal { mantissa: 0i64, scale: 0u8 }, last_qty: .None, last_px: .None,
     }
     assert (try encode_execution_report(er_neg_leaves)) == .Err(Error.InvalidField)
     let er_neg_cum: ExecutionReport = ExecutionReport {
         header: sample_header(FixVersion.Fix44, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
-        exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        exec_trans_type: .None, exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        order_qty: .Some(Decimal { mantissa: 10i64, scale: 0u8 }),
         leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 }, cum_qty: Decimal { mantissa: -1i64, scale: 0u8 },
         avg_px: Decimal { mantissa: 0i64, scale: 0u8 }, last_qty: .None, last_px: .None,
     }
     assert (try encode_execution_report(er_neg_cum)) == .Err(Error.InvalidField)
     let er_neg_avg: ExecutionReport = ExecutionReport {
         header: sample_header(FixVersion.Fix44, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
-        exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        exec_trans_type: .None, exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        order_qty: .Some(Decimal { mantissa: 10i64, scale: 0u8 }),
         leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 }, cum_qty: Decimal { mantissa: 0i64, scale: 0u8 },
         avg_px: Decimal { mantissa: -1i64, scale: 0u8 }, last_qty: .None, last_px: .None,
     }
     assert (try encode_execution_report(er_neg_avg)) == .Err(Error.InvalidField)
     let er_neg_last: ExecutionReport = ExecutionReport {
         header: sample_header(FixVersion.Fix44, 1, false), order_id: "O", exec_id: "E", cl_ord_id: .None,
-        exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        exec_trans_type: .None, exec_type: ExecType.New, ord_status: OrdStatus.New, symbol: "X", side: Side.Buy,
+        order_qty: .Some(Decimal { mantissa: 10i64, scale: 0u8 }),
         leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 }, cum_qty: Decimal { mantissa: 0i64, scale: 0u8 },
         avg_px: Decimal { mantissa: 0i64, scale: 0u8 }, last_qty: .Some(Decimal { mantissa: -1i64, scale: 0u8 }), last_px: .None,
     }
     assert (try encode_execution_report(er_neg_last)) == .Err(Error.InvalidField)
     assert (try decode_execution_report(raw_frame("FIX.4.4", "35=0\x0149=A\x0156=B\x0134=1\x0152=T\x01"))) == .Err(Error.InvalidField)
-    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=Z\x0139=0\x0155=X\x0154=1\x01151=0\x0114=0\x016=0\x01"))) == .Err(Error.InvalidField)
-    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=Z\x0155=X\x0154=1\x01151=0\x0114=0\x016=0\x01"))) == .Err(Error.InvalidField)
-    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x01151=-1\x0114=0\x016=0\x01"))) == .Err(Error.InvalidField)
-    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x01151=0\x0114=-1\x016=0\x01"))) == .Err(Error.InvalidField)
-    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x01151=0\x0114=0\x016=-1\x01"))) == .Err(Error.InvalidField)
-    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x01151=0\x0114=0\x016=0\x0132=-1\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=Z\x0139=0\x0155=X\x0154=1\x0138=10\x01151=0\x0114=0\x016=0\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=Z\x0155=X\x0154=1\x0138=10\x01151=0\x0114=0\x016=0\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x0138=10\x01151=-1\x0114=0\x016=0\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x0138=10\x01151=0\x0114=-1\x016=0\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x0138=10\x01151=0\x0114=0\x016=-1\x01"))) == .Err(Error.InvalidField)
+    assert (try decode_execution_report(raw_frame("FIX.4.4", "35=8\x0149=A\x0156=B\x0134=1\x0152=T\x0137=O\x0117=E\x01150=0\x0139=0\x0155=X\x0154=1\x0138=10\x01151=0\x0114=0\x016=0\x0132=-1\x01"))) == .Err(Error.InvalidField)
 
-    // 2. OrderCancelRequest (35=F)
+    // 2. OrderCancelRequest (35=F) — FIX 4.2 requires OrderQty(38); optional on FIX 4.4 / FIXT.1.1
+    let cxl42_ok: OrderCancelRequest = OrderCancelRequest {
+        header: sample_header(FixVersion.Fix42, 14, false),
+        orig_cl_ord_id: "ORD-42",
+        cl_ord_id: "CXL-42",
+        symbol: "AAPL",
+        side: Side.Buy,
+        transact_time: "20261229-20:46:00.000",
+        order_qty: .Some(Decimal { mantissa: 100i64, scale: 0u8 }),
+    }
+    assert decode_order_cancel_request(encode_order_cancel_request(cxl42_ok)?)? == cxl42_ok
+    let cxl42_missing_qty: OrderCancelRequest = OrderCancelRequest {
+        header: sample_header(FixVersion.Fix42, 14, false),
+        orig_cl_ord_id: "ORD-42",
+        cl_ord_id: "CXL-42-MISS",
+        symbol: "AAPL",
+        side: Side.Buy,
+        transact_time: "20261229-20:46:00.000",
+        order_qty: .None,
+    }
+    assert (try encode_order_cancel_request(cxl42_missing_qty)) == .Err(Error.MissingRequiredTag)
+    assert (try decode_order_cancel_request(raw_frame("FIX.4.2", "35=F\x0149=A\x0156=B\x0134=1\x0152=T\x0141=O\x0111=C\x0155=X\x0154=1\x0160=T\x01"))) == .Err(Error.MissingRequiredTag)
+
     let cxl1: OrderCancelRequest = OrderCancelRequest {
         header: sample_header(FixVersion.Fix44, 15, false),
         orig_cl_ord_id: "ORD-1",
@@ -765,9 +992,14 @@ test "seeded fuzz: wire mutations, truncations, and arbitrary byte streams never
         let wire: Vec<u8> = match t.pick(5) {
             0 => {
                 let is_lim: bool = t.pick(2) == 1
+                let hi: Option<HandlInst> = match ver {
+                    .Fix42 => .Some(HandlInst.AutomatedPrivate)
+                    .Fix44 | .FixT11 => if t.pick(2) == 1 { .Some(HandlInst.Manual) } else { .None }
+                }
                 let nos: NewOrderSingle = NewOrderSingle {
                     header: h,
                     cl_ord_id: "F-ORD",
+                    handl_inst: hi,
                     symbol: "AAPL",
                     side: if t.pick(2) == 0 { Side.Buy } else { Side.Sell },
                     transact_time: "20261229-20:45:00.000",
@@ -781,15 +1013,29 @@ test "seeded fuzz: wire mutations, truncations, and arbitrary byte streams never
                 w
             }
             1 => {
+                let ett: Option<ExecTransType> = match ver {
+                    .Fix42 => .Some(ExecTransType.New)
+                    .Fix44 | .FixT11 => .None
+                }
+                let et: ExecType = match ver {
+                    .Fix42 => ExecType.Fill
+                    .Fix44 | .FixT11 => ExecType.Trade
+                }
+                let oq: Option<Decimal> = match ver {
+                    .Fix44 => .Some(Decimal { mantissa: (t.pick(1000) + 1).to_i64(), scale: 2u8 })
+                    .Fix42 | .FixT11 => .None
+                }
                 let er: ExecutionReport = ExecutionReport {
                     header: h,
                     order_id: "EX-1",
                     exec_id: "E-1",
                     cl_ord_id: .Some("F-ORD"),
-                    exec_type: ExecType.Trade,
+                    exec_trans_type: ett,
+                    exec_type: et,
                     ord_status: OrdStatus.Filled,
                     symbol: "AAPL",
                     side: Side.Buy,
+                    order_qty: oq,
                     leaves_qty: Decimal { mantissa: 0i64, scale: 0u8 },
                     cum_qty: Decimal { mantissa: (t.pick(1000)).to_i64(), scale: 2u8 },
                     avg_px: Decimal { mantissa: (t.pick(100_000)).to_i64(), scale: 4u8 },
@@ -801,6 +1047,10 @@ test "seeded fuzz: wire mutations, truncations, and arbitrary byte streams never
                 w
             }
             2 => {
+                let cxl_qty: Option<Decimal> = match ver {
+                    .Fix42 => .Some(Decimal { mantissa: (t.pick(1000) + 1).to_i64(), scale: 0u8 })
+                    .Fix44 | .FixT11 => .None
+                }
                 let cxl: OrderCancelRequest = OrderCancelRequest {
                     header: h,
                     orig_cl_ord_id: "O-1",
@@ -808,7 +1058,7 @@ test "seeded fuzz: wire mutations, truncations, and arbitrary byte streams never
                     symbol: "MSFT",
                     side: Side.Sell,
                     transact_time: "20261229-20:45:00",
-                    order_qty: .None,
+                    order_qty: cxl_qty,
                 }
                 let w: Vec<u8> = encode_order_cancel_request(cxl)?
                 assert decode_order_cancel_request(w)? == cxl
