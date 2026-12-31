@@ -71,6 +71,25 @@ pub fn roundtrip_and_check_seq() -> blood_fix.InSeqAction fails { blood_fix.Erro
 blood pkg add github:blood-finance/blood-fix@v0.1.0 --name blood_fix
 ```
 
+Or pin directly in `package.blood` with zero ambient capabilities:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_fix"
+        source: .Git {
+            url: "https://github.com/blood-finance/blood-fix"
+            tag: "v0.1.0"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map blood_fix
+```
+
 > Star `blood-fix` to keep a fail-closed FIX 4.2/4.4/FIXT.1.1 wire codec and deterministic sequence engine handy.
 
 ## Verification & Performance Scorecard
@@ -118,7 +137,7 @@ See [bench/compare/README.md](bench/compare/README.md) for the reproducible Rust
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
 
 ## License
 
